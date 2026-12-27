@@ -417,7 +417,10 @@
       addEventListener('error', (event) => {
         if (window.__GAME_READY) return;
         const node = event.target;
-        const moduleScript = node && node.tagName === 'SCRIPT' && node.type === 'module';
+        // Only the game's own files: a host-added script (e.g. analytics) that
+        // an ad blocker stops must not restart the game.
+        const moduleScript = node && node.tagName === 'SCRIPT' && node.type === 'module'
+          && new URL(node.src, location.href).origin === location.origin;
         const message = String(event.message || '');
         if (moduleScript || /module script|dynamically imported module|module preload/i.test(message)) {
           recover('module');
