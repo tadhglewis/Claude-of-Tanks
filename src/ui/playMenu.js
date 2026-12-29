@@ -30,6 +30,7 @@ const ROOM_ERRORS = {
   offline: 'The room can’t be reached. Check your connection and try again.',
 };
 const explain = (reason) => ROOM_ERRORS[reason] || 'The room closed.';
+const JOINING = 'Joining…';
 const online = () => globalThis.DevsListened || null;
 
 const CSS = `
@@ -825,7 +826,9 @@ export function createPlayMenu({
         if (reason !== 'left') setStatus(explain(reason), true);
       }),
     ];
-    return startSession(options);
+    return startSession(options).then(() => {
+      if (status.textContent === JOINING) setStatus('');
+    });
   }
 
   async function connectRoom(kind, code = null) {
@@ -834,15 +837,19 @@ export function createPlayMenu({
     if (!site) throw new Error('Playing together isn’t available right now.');
     const name = normalizePlayerName(nameInput.value);
     if (name && !site.name) remember(PLAYER_NAME_KEY, name);
-    const options = { maxPlayers: MAX_ROOM_PLAYERS, ...(name && !site.name ? { name } : {}) };
+    const options = { maxPlayers: MAX_ROOM_PLAYERS, runHidden: true, ...(name && !site.name ? { name } : {}) };
     setConnecting(true);
     try {
       if (kind === 'join') {
         await useRoom(await site.join({ ...options, code, create: false }));
-      } else {
-        if (kind === 'create') remember(ROOM_SIZE_KEY, createSizeSelect.value);
-        await useRoom(await site.join(options), kind === 'public'
+      } else if (kind === 'public') {
+        // The fullest battle with a free place, or a new one.
+        const found = await site.playOnline(options);
+        await useRoom(found, found.isHost && !found.shared.public
           ? { isPublic: true, teamSize: PUBLIC_TEAM_SIZE, playNow: true } : {});
+      } else {
+        remember(ROOM_SIZE_KEY, createSizeSelect.value);
+        await useRoom(await site.join(options));
       }
     } catch (error) {
       closeCurrentSession('connection_failed');
@@ -893,7 +900,7 @@ export function createPlayMenu({
       join.className = 'action alt';
       join.textContent = 'Join';
       join.disabled = connecting;
-      join.addEventListener('click', () => connect('Joining…', () => connectRoom('join', entry.code)));
+      join.addEventListener('click', () => connect(JOINING, () => connectRoom('join', entry.code)));
       row.append(thumb, copy, join);
       battleList.appendChild(row);
     }
@@ -907,15 +914,6 @@ export function createPlayMenu({
         clearTimeout(refreshTimer);
         refreshTimer = setTimeout(refreshBattles, PUBLIC_REFRESH_MS);
       });
-  }
-
-  async function playNow() {
-    const rooms = await openBattles().catch(() => []);
-    for (const entry of rooms.slice(0, 3)) {
-      // It can have filled up or ended a moment ago.
-      try { await connectRoom('join', entry.code); return; } catch (_) { /* the next one */ }
-    }
-    await connectRoom('public');
   }
 
   async function connect(message, run) {
@@ -952,8 +950,8 @@ export function createPlayMenu({
     selectMode(button.dataset.mode);
   }));
   createBtn.addEventListener('click', () => connect('Opening a room…', () => connectRoom('create')));
-  joinBtn.addEventListener('click', () => connect('Joining…', () => connectRoom('join', codeInput.value)));
-  playNowBtn.addEventListener('click', () => connect('Looking for a battle…', playNow));
+  joinBtn.addEventListener('click', () => connect(JOINING, () => connectRoom('join', codeInput.value)));
+  playNowBtn.addEventListener('click', () => connect('Looking for a battle…', () => connectRoom('public')));
   root.querySelector('[data-action="copy"]').addEventListener('click', async () => {
     if (!devsRoom || online()?.invite()) return;
     try {
@@ -1054,7 +1052,7 @@ export function createPlayMenu({
     root.classList.add('show');
     room.classList.add('show');
     if (!devsRoom) selectMode('private');
-    else setStatus('Joining…');
+    else setStatus(JOINING);
   }
   function setRoomError(reason) { setStatus(explain(reason), true); }
   function showCurrentRoom() {

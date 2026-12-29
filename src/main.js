@@ -2850,29 +2850,6 @@ function forgetNetworkRoom() {
 
 bus.on('phase:change', syncRoomChatVisibility);
 
-// Browsers stop drawing a hidden page, and slow its timers down, but not those
-// of a worker. The others can play on while the host looks at another tab.
-let hiddenPump = null;
-function syncHiddenPump() {
-  const needed = document.hidden && networkMatch?.role === 'host';
-  if (!needed) { hiddenPump?.terminate(); hiddenPump = null; return; }
-  if (hiddenPump) return;
-  try {
-    const url = URL.createObjectURL(new Blob(
-      ['setInterval(()=>postMessage(0),16)'], { type: 'text/javascript' }));
-    hiddenPump = new Worker(url);
-    URL.revokeObjectURL(url);
-  } catch (_) { return; }
-  let last = performance.now();
-  hiddenPump.onmessage = () => {
-    const now = performance.now();
-    const dt = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    pumpNetworkMatch(dt, now);
-  };
-}
-document.addEventListener('visibilitychange', syncHiddenPump);
-
 function networkInputFrame() {
   const player = game.player;
   if (!player || !player.state || !player.input || player.combat?.destroyed) return null;
@@ -2965,7 +2942,6 @@ function closeNetworkMatch(reason = 'network_match_closed') {
   if (networkMatch) networkMatch.close(reason);
   disposeNetworkPresentation();
   networkMatch = null;
-  syncHiddenPump();
   clearActiveNetworkRoom();
 }
 
@@ -3088,7 +3064,6 @@ async function presentNetworkBattle({
   });
   markLoadStage('world');
   networkMatch = await connectMatch();
-  syncHiddenPump();
   markLoadStage('connect');
   const cfg = getMapConfig(mapId);
   battleLoad.show({
@@ -4222,6 +4197,13 @@ function tick(nowMs) {
   // whole gap. The PAUSE block below extends this on the resume edge.
   let dtR = Math.min(0.1, Math.max(0, (nowMs - lastMs) / 1000));
   lastMs = nowMs;
+  // The room keeps frames coming while the page is hidden, so that the others
+  // can play on while the host looks at another tab. Nobody sees this page, so
+  // nothing is drawn. (A hidden page with focus is an embedded pane, see above.)
+  if (document.hidden && !document.hasFocus()) {
+    if (networkMatch?.role === 'host') pumpNetworkMatch(dtR, nowMs);
+    return;
+  }
   devTrace?.frame(dtR * 1000);
   if (graphicsContextLost) return;
 
@@ -6975,7 +6957,7 @@ relaxShaderChecks(renderer);
 // "fully initialised" and must not depend on a keypress.
 const entryReady = boot.ready();
 // Adds Play with friends to the menu that Devs Listened puts around the game.
-globalThis.DevsListened?.withFriends({ maxPlayers: 4 },
+globalThis.DevsListened?.withFriends({ maxPlayers: 4, runHidden: true },
   (room) => openRoom(room).catch((error) => console.error('[room] failed to open', error)),
   (error) => {
     getPlayMenu().then(async (menu) => {
