@@ -379,6 +379,7 @@ export function createAuthoritativeMatch({
       team,
       state,
       combat,
+      name: record.name || null,
       equip: equipment,
       input,
       bot,
@@ -415,17 +416,17 @@ export function createAuthoritativeMatch({
     rng: mulberry32(seed + 31000),
     teams: [TEAM_ALPHA, TEAM_BRAVO],
   });
-  const botNavigation = entities.some((entity) => entity.bot)
-    ? createBotNavigationGrid({
+  let botNavigation = null;
+  /** Let a bot drive this tank: from the start, or when its player left. */
+  function driveByBot(entity) {
+    entity.bot = true;
+    if (entity.aiCtl) return;
+    botNavigation ||= createBotNavigationGrid({
       heightField,
       queryObstacles: worldCollision?.queryObstacles || null,
       getObstacles: () => staticObstacles,
-    })
-    : null;
-
-  for (let index = 0; index < entities.length; index++) {
-    const entity = entities[index];
-    if (!entity.bot) continue;
+    });
+    const index = entities.indexOf(entity);
     const opponents = entities.filter((entry) => entry.team !== entity.team);
     const allies = entities.filter((entry) => entry !== entity && entry.team === entity.team);
     const botRng = mulberry32(seed + 41000 + index * 997);
@@ -460,6 +461,11 @@ export function createAuthoritativeMatch({
       }), { loop: false });
     }
   }
+  for (const entity of entities) if (entity.bot) driveByBot(entity);
+
+  /** Tanks that someone is about to drive while the battle is on, with who. */
+  const takenSeats = new Map();
+  const rename = (entity, name) => emit('commander_changed', { id: entity.id, name: name || entity.name });
 
   function emit(type, payload) {
     if (pendingEvents.length >= MAX_EVENTS) pendingEvents.shift();
@@ -928,6 +934,25 @@ export function createAuthoritativeMatch({
   const simulation = {
     entities,
     entityById,
+    /**
+     * Find a tank for someone who enters during the battle: their own if they
+     * had one, or else a bot's, on the side with fewer people.
+     */
+    takeSeat(peerId) {
+      if (result || phase === 'loading') return null;
+      const own = entityById.get(peerId);
+      if (own) return { entityId: own.id, team: own.team };
+      const people = { [TEAM_ALPHA]: 0, [TEAM_BRAVO]: 0 };
+      for (const entity of entities) {
+        if (!entity.bot || takenSeats.has(entity.id)) people[entity.team]++;
+      }
+      const free = entities.filter((entity) => entity.bot && !entity.combat.destroyed &&
+        !takenSeats.has(entity.id));
+      free.sort((a, b) => people[a.team] - people[b.team] ||
+        b.combat.hp / b.spec.hp - a.combat.hp / a.spec.hp);
+      return free.length ? { entityId: free[0].id, team: free[0].team } : null;
+    },
+
     requiredPeerIds: entities.filter((entity) => !entity.bot).map((entity) => entity.id),
     heightField,
     get timeS() { return timeS; },
@@ -945,7 +970,24 @@ export function createAuthoritativeMatch({
 
     onPeerJoin({ peerId }) {
       const entity = entityById.get(peerId);
-      if (entity) entity.connected = true;
+      if (!entity) return;
+      entity.connected = true;
+      takenSeats.set(entity.id, true);
+    },
+
+    /** Their screen has loaded, so they take over from the bot. */
+    onPeerReady({ peerId, metadata }) {
+      const entity = entityById.get(peerId);
+      if (!entity?.bot || phase === 'loading') return;
+      entity.bot = false;
+      entity.input.fire = false;
+      rename(entity, metadata?.name);
+    },
+
+    /** The battle starts without them. */
+    onPeerLate({ peerId }) {
+      const entity = entityById.get(peerId);
+      if (entity) driveByBot(entity);
     },
 
     onPeerLeave({ peerId }) {
@@ -956,6 +998,11 @@ export function createAuthoritativeMatch({
         entity.input.steer = 0;
         entity.input.brake = true;
         entity.input.fire = false;
+        takenSeats.delete(entity.id);
+        if (!entity.combat.destroyed && !result) {
+          driveByBot(entity);
+          rename(entity);
+        }
       }
     },
 
@@ -1029,7 +1076,7 @@ export function createAuthoritativeMatch({
       };
       const canObserveEvent = (_id, event) => {
         if (!viewer) return true;
-        if (event.type === 'world_prop_destroyed') return true;
+        if (event.type === 'world_prop_destroyed' || event.type === 'commander_changed') return true;
         for (const id of [
           event.id, event.shooterId, event.targetId, event.killerId,
           event.aId, event.bId,

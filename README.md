@@ -62,7 +62,7 @@ films, 24-shot mosaic, and directed Strv 122 versus Leclerc sequence now publish
 | Worlds | **20** authored battlefields with shared structures, wrecks, utility networks, loose props, placement, collision, and destruction |
 | Authority | Fixed **60 Hz** movement, ballistics, armor, damage, spotting, bots, destructibles, and result |
 | Presentation | Direct Three.js/WebGL renderer with a measured **120 FPS** test path, adaptive quality, stable shadows, SMAA/FSR, and GPU recovery |
-| Play | Solo bots, persistent private rooms, LAN rooms, room chat, spectators, rematches, and dedicated ranked authority |
+| Play | Solo bots, rooms with friends, public battles, room chat, spectators, and rematches |
 | Platforms | Mouse/keyboard and complete touch controls with safe-area layout and device-adaptive rendering |
 | Tools | Scene Studio, Tank Gallery, exact-surface review, deterministic capture, vehicle anatomy, and release gates |
 
@@ -210,7 +210,9 @@ thermal limits, GPU and driver, resolution, and quality level. Combat rules rema
   <img src="public/brand/features/multiplayer.svg" width="52" alt="Multiplayer tanks icon" title="Authoritative multiplayer">
 </p>
 
-Local, LAN, browser-hosted private, and dedicated ranked modes share the same renderer-free movement and combat rules.
+This copy is played on [Devs Listened](https://devslistened.tadhglewis.com), whose rooms connect the players: up to four
+friends, or strangers in a public battle, with bots in the other places. Solo and multiplayer share the same renderer-free
+movement and combat rules.
 Clients send intent, never trusted hits or damage. Snapshot filtering, local prediction/reconciliation, bounded remote
 interpolation, reliable fire edges, reconnectable room state, and separate control/chat delivery keep a moving and firing
 7v7 battle responsive without giving the client authority.
@@ -263,7 +265,6 @@ Regenerate the current public archive:
 ```bash
 npm run shots:battle:generate
 npm run shots:battle:grade -- --root shots/marketing-battles-r3
-node tools/marketing-shots/capture-multiplayer-dual-screen.mjs
 npm run studio:action:render
 npm run showcase:publish
 npm run showcase:check
@@ -334,9 +335,9 @@ src/world/     twenty maps, terrain, vegetation, props, collision, destruction
 src/vehicles/  specs, procedural geometry, materials, profiles, asset verification
 src/sim/       DOM-free movement, aiming, ballistics, armor, damage, spotting
 src/game/      local composition, bots, input, profile, killcam, Scene Studio
-src/net/       protocol, rooms, chat, snapshots, prediction, WebRTC/WebSocket
+src/net/       protocol, rooms, chat, snapshots, prediction, Devs Listened rooms
 src/ui/        garage, battle HUD, reports, settings, diagnostics, touch controls
-server/        signaling, persistent rooms, dedicated authority, ranked service
+server/        tests of the authority with headless world collision
 ```
 
 Start with [Technical overview](docs/TECHNICAL-OVERVIEW.md), [Product features](docs/FEATURES.md),
@@ -349,7 +350,6 @@ Start with [Technical overview](docs/TECHNICAL-OVERVIEW.md), [Product features](
 npm install
 npx vite
 npm test
-npm run test:net:browser
 npm run tank:native:check
 npm run build
 npm run build:private

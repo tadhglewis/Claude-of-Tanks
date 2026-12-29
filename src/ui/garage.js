@@ -1904,13 +1904,10 @@ export function createGarage(opts) {
     `<span class="choice-name">Bots</span><small>Solo</small></button>` +
     `<button class="cot-battle-choice" type="button" role="menuitemradio" data-mode="private" aria-checked="false">` +
     `<span class="choice-icon">${uiIconSVG('battlePrivate', 17)}</span>` +
-    `<span class="choice-name">Private</span><small>Code</small></button>` +
-    `<button class="cot-battle-choice" type="button" role="menuitemradio" data-mode="lan" aria-checked="false">` +
+    `<span class="choice-name">Friends</span><small>Invite</small></button>` +
+    `<button class="cot-battle-choice" type="button" role="menuitemradio" data-mode="public" aria-checked="false">` +
     `<span class="choice-icon">${uiIconSVG('battleLan', 17)}</span>` +
-    `<span class="choice-name">LAN</span><small>Wi-Fi</small></button>` +
-    `<button class="cot-battle-choice" type="button" role="menuitemradio" data-mode="ranked" aria-checked="false">` +
-    `<span class="choice-icon">${uiIconSVG('battleRanked', 17)}</span>` +
-    `<span class="choice-name">Ranked</span><small>ELO</small></button>` +
+    `<span class="choice-name">Public</span><small>Anyone</small></button>` +
     `</div><button class="cot-room-reminder" type="button" aria-label="Open active room">` +
     `<span class="rr-dot"></span><span class="rr-copy"></span></button></div>` +
     `<div class="stats"></div>` +
@@ -3232,9 +3229,8 @@ export function createGarage(opts) {
 
   const battleModeMeta = {
     solo: { short: 'BOTS', label: 'Bots', icon: 'battleBots' },
-    private: { short: 'CODE', label: 'Private', icon: 'battlePrivate' },
-    lan: { short: 'LAN', label: 'LAN', icon: 'battleLan' },
-    ranked: { short: 'RANK', label: 'Ranked', icon: 'battleRanked' },
+    private: { short: 'FRIENDS', label: 'Friends', icon: 'battlePrivate' },
+    public: { short: 'PUBLIC', label: 'Public', icon: 'battleLan' },
   };
   function closeBattleMenu({ restoreFocus = false } = {}) {
     battleMenu.classList.remove('open');
@@ -3553,7 +3549,7 @@ export function createGarage(opts) {
       const count = Math.max(0, Number(status.readyCount) || 0);
       const total = Math.max(0, Number(status.total) || 0);
       roomReminder.querySelector('.rr-copy').innerHTML =
-        `<b>${status.mode === 'lan' ? 'LAN' : 'PRIVATE'} ROOM ${status.roomCode || ''}</b> · ` +
+        `<b>${status.mode === 'public' ? 'PUBLIC' : 'FRIENDS'} ROOM ${status.roomCode || ''}</b> · ` +
         `${ready ? 'READY' : 'NOT READY'} · ${count}/${total} READY`;
       roomReminder.classList.add('show');
       roomReminder.classList.toggle('ready', ready);

@@ -7,8 +7,8 @@ description: Implement the transport-independent multiplayer protocol, lobby, au
 
 ## Purpose
 
-Provide one authoritative match path for campaign, LAN, private, and ranked
-play without importing Three.js rendering or DOM state.
+Provide one authoritative match path for solo play, rooms with friends and
+public battles without importing Three.js rendering or DOM state.
 
 ## Mental model & key files
 
@@ -18,14 +18,12 @@ play without importing Three.js rendering or DOM state.
 - `snapshot.js` owns quantization, visibility filtering, and interpolation.
 - `snapshotWireCodec.js` owns compact binary snapshot rows; protocol v2 uses
   explicit snapshot acknowledgements, per-peer deltas, and periodic keyframes.
-- `loopbackTransport.js`, `channelTransport.js`, and `webrtcPeer.js` implement
-  the same bounded transport contract.
+- `loopbackTransport.js` and `roomTransport.js` implement the same bounded
+  transport contract. The second one uses a Devs Listened room.
 - `localSession.js` proves solo play traverses the real host/client path.
-- `rankedServiceClient.js` owns service-scoped ladder identity and queue polling;
-  `dedicatedClient.js` owns authenticated WebSocket handoff and reconnect.
-- `privateRoomSession.js` owns lobby WebRTC composition;
-  `privateMatchHandoff.js` deterministically fills open team slots with bots
-  and releases those same channels to match authority.
+- `privateRoomSession.js` owns both sides of a room, and lets players enter
+  during a battle; `privateMatchHandoff.js` deterministically fills open team
+  slots with bots and releases the same transports to match authority.
 - `browserBattleBridge.js` is presentation-only and must stay lazy from main.
 
 ## Patterns and invariants
@@ -34,11 +32,9 @@ play without importing Three.js rendering or DOM state.
 - Authority accepts controls only; it computes every gameplay result.
 - Spotting filters data before serialization.
 - Queues, extrapolation, catch-up, sequences, and payload sizes are bounded.
-- WebRTC control/events stay reliable and ordered; replaceable snapshots and
-  live input use the unordered zero-retransmit state lane. Fire/consumable
-  edges repeat until acknowledged and authority deduplicates them. WebSocket
-  snapshots and input coalesce under backpressure so stale state cannot
-  consume control headroom.
+- Control and events stay reliable and ordered. Only the newest snapshot and
+  input count, and input goes out 30 times a second at most. Fire and
+  consumable edges repeat until acknowledged, and authority deduplicates them.
 - Modules remain Node-runnable with no DOM/WebGL dependency.
 - Tests exercise the public host/client interface, not private internals.
 

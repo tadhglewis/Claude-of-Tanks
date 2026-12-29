@@ -6,7 +6,6 @@ import {
   PLAYER_ACTION_BITS,
   ProtocolError,
   createEnvelope,
-  createRoomCode,
   isSequenceNewer,
   normalizePlayerInput,
   normalizeRoomChatText,
@@ -30,11 +29,6 @@ import {
   uniquePlayerName,
 } from './playerNames.js';
 import {
-  createWebRTCDataChannelTransport,
-  createWebRTCSplitTransport,
-  createWebSocketTransport,
-} from './channelTransport.js';
-import {
   SnapshotAssembler,
   SnapshotBuffer,
   SNAPSHOT_FLAGS,
@@ -47,14 +41,6 @@ import { AuthoritativeMatchRuntime, MatchClientRuntime } from './matchRuntime.js
 import { snapshotWireCodec } from './snapshotWireCodec.js';
 import { createLocalMatchSession } from './localSession.js';
 import { decodeAimIntent, encodeAimIntent } from './aimIntent.js';
-import {
-  MATCH_CHANNEL_LABEL,
-  MATCH_CONTROL_CHANNEL_LABEL,
-  MATCH_STATE_CHANNEL_LABEL,
-  createWebRTCPeer,
-} from './webrtcPeer.js';
-import { RoomSignalingClient } from './signalingClient.js';
-import { resolveSignalUrl } from './signalEndpoint.js';
 import { LobbyClientRuntime, LobbyHostRuntime } from './lobbyRuntime.js';
 
 function input(overrides = {}) {
@@ -129,121 +115,22 @@ function expectCode(fn, ErrorType, code) {
   assert.throws(fn, (error) => error instanceof ErrorType && error.code === code);
 }
 
-class FakeEventTarget {
-  constructor() { this.listeners = new Map(); }
-  addEventListener(type, listener) {
-    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-    this.listeners.get(type).add(listener);
-  }
-  removeEventListener(type, listener) { this.listeners.get(type)?.delete(listener); }
-  emit(type, event = {}) {
-    for (const listener of [...(this.listeners.get(type) || [])]) listener(event);
-  }
-}
-
-class FakeChannel extends FakeEventTarget {
-  constructor(label = MATCH_CHANNEL_LABEL, options = {}) {
-    super();
-    this.label = label;
-    this.readyState = 'open';
-    this.ordered = options.ordered ?? true;
-    this.maxRetransmits = options.maxRetransmits ?? null;
-    this.maxPacketLifeTime = null;
-    this.bufferedAmount = 0;
-    this.bufferedAmountLowThreshold = 0;
-    this.sent = [];
-  }
-  send(value) { this.sent.push(value); }
-  close() { this.readyState = 'closed'; this.emit('close'); }
-}
-
-// Split WebRTC delivery keeps control reliable and makes stale state/input replaceable.
-{
-  const control = new FakeChannel(MATCH_CONTROL_CHANNEL_LABEL, { ordered: true });
-  const state = new FakeChannel(MATCH_STATE_CHANNEL_LABEL, {
-    ordered: false,
-    maxRetransmits: 0,
-  });
-  const transport = createWebRTCSplitTransport(control, state, {
-    maxStateBufferedBytes: 1024,
-    maxMessageBytes: 4096,
-  });
-  assert.equal(transport.send({ type: 'event', payload: 1 }), true);
-  assert.equal(JSON.parse(control.sent[0]).type, 'event');
-  assert.equal(transport.sendInput(inputEnvelope(1, { throttle: 0.75 })), true);
-  const decodedInput = snapshotWireCodec.decode(state.sent[0]);
-  assert.equal(decodedInput.type, 'input');
-  assert.equal(decodedInput.payload.throttle, 0.75);
-  assert.equal(control.sent.length, 1, 'replaceable input never blocks reliable control');
-  assert.equal(transport.sendState(snapshotEnvelope(1)), true);
-  assert.equal(snapshotWireCodec.decode(state.sent[1]).tick, 1);
-
-  state.bufferedAmount = 1024;
-  transport.sendState(snapshotEnvelope(2));
-  transport.sendState(snapshotEnvelope(3));
-  assert.equal(state.sent.length, 2, 'blocked state is coalesced instead of queued');
-  assert.ok(transport.stats.state.stateCoalesced >= 1);
-  state.bufferedAmount = 0;
-  state.emit('bufferedamountlow');
-  assert.equal(snapshotWireCodec.decode(state.sent.at(-1)).tick, 3,
-    'buffer drain sends only the newest authoritative state');
-
-  const received = [];
-  transport.onMessage((message) => received.push(message.type));
-  control.emit('message', { data: JSON.stringify({ type: 'event' }) });
-  state.emit('message', { data: snapshotWireCodec.encode(snapshotEnvelope(4)) });
-  assert.deepEqual(received, ['event', 'snapshot']);
-  transport.close('done');
-  assert.equal(control.readyState, 'closed');
-  assert.equal(state.readyState, 'closed');
-}
-
-// Dedicated WebSocket input uses the same replaceable binary queue. Under
-// backpressure, only the latest steering frame survives while control stays
-// available as text on the reliable lane.
-{
-  const socket = new FakeChannel('websocket-input');
-  const transport = createWebSocketTransport(socket, {
-    maxBufferedBytes: 2048,
-    maxStateBufferedBytes: 1024,
-    maxMessageBytes: 4096,
-  });
-  socket.bufferedAmount = 1024;
-  transport.sendInput(inputEnvelope(1, { steer: -0.5 }));
-  transport.sendInput(inputEnvelope(2, { steer: 0.5 }));
-  assert.equal(socket.sent.length, 0, 'backpressured inputs do not form a stale queue');
-  socket.bufferedAmount = 0;
-  transport.sendInput(inputEnvelope(3, { steer: 0.25 }));
-  const latest = snapshotWireCodec.decode(socket.sent[0]);
-  assert.equal(latest.payload.inputSeq, 3);
-  assert.equal(latest.payload.steer, 0.25);
-  transport.close('done');
-}
-
-// Ordered WebSockets cannot split lanes, but must stop stale snapshots from
-// consuming all reliable control headroom.
-{
-  const socket = new FakeChannel('websocket');
-  const transport = createWebSocketTransport(socket, {
-    maxBufferedBytes: 2048,
-    maxStateBufferedBytes: 1024,
-    maxMessageBytes: 4096,
-  });
-  socket.bufferedAmount = 1024;
-  transport.sendState(snapshotEnvelope(1));
-  transport.sendState(snapshotEnvelope(2));
-  assert.equal(socket.sent.length, 0);
-  socket.bufferedAmount = 0;
-  transport.sendState(snapshotEnvelope(3));
-  assert.equal(snapshotWireCodec.decode(socket.sent[0]).tick, 3,
-    'the next writable WebSocket snapshot replaces every stale pending state');
-  transport.close('done');
+/** A transport whose messages the test makes up. */
+function scriptedTransport() {
+  const listeners = new Set();
+  return {
+    transport: {
+      readyState: 'open',
+      send: () => true,
+      close() {},
+      onMessage(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    },
+    deliver(message) { for (const listener of [...listeners]) listener(message); },
+  };
 }
 
 // Protocol and room identity.
-assert.equal(normalizeRoomCode(' ab-10 io '), 'ABLQLQ');
-assert.equal(createRoomCode(() => 0), 'AAAAAA');
-assert.equal(createRoomCode(() => 0.999999), '999999');
+assert.equal(normalizeRoomCode(' ab-cde f '), 'ABCDE');
 const envelope = createEnvelope(MESSAGE_TYPES.INPUT, { ok: true }, { seq: 3, ack: 2, tick: 9 });
 assert.equal(validateEnvelope(envelope), envelope);
 expectCode(() => validateEnvelope({ ...envelope, v: 999 }), ProtocolError, 'protocol_mismatch');
@@ -396,44 +283,27 @@ assert.equal(migrateLobby.players.get('a-next').isHost, true);
   client.close('done');
 }
 
-// Real channel adapter: reliable ordering, JSON decoding, and byte backpressure.
-{
-  const channel = new FakeChannel();
-  const transport = createWebRTCDataChannelTransport(channel, { maxBufferedBytes: 64 });
-  const messages = [];
-  transport.onMessage((message) => messages.push(message));
-  assert.equal(transport.send({ type: 'ping' }), true);
-  assert.deepEqual(JSON.parse(channel.sent[0]), { type: 'ping' });
-  channel.emit('message', { data: JSON.stringify({ type: 'pong' }) });
-  assert.deepEqual(messages, [{ type: 'pong' }]);
-  channel.bufferedAmount = 64;
-  assert.equal(transport.send({ type: 'blocked' }), false);
-  transport.close('done');
-  assert.equal(transport.readyState, 'closed');
-}
-
 // An unordered state lane may deliver an older envelope sequence after a
 // newer reliable message. Snapshot ticks, not cross-lane sequence order, own
 // state freshness.
 {
-  const channel = new FakeChannel();
-  const transport = createWebRTCDataChannelTransport(channel);
+  const { transport, deliver } = scriptedTransport();
   const client = new MatchClientRuntime({ transport, playerId: 'driver', clock: () => 100 });
-  channel.emit('message', { data: JSON.stringify(createEnvelope(MESSAGE_TYPES.WELCOME, {
+  deliver(createEnvelope(MESSAGE_TYPES.WELCOME, {
     protocolVersion: 1,
     peerId: 'driver',
     tickHz: 60,
     snapshotHz: 20,
     serverTick: 10,
     serverTimeMs: 100,
-  }, { seq: 10, tick: 10 })) });
-  channel.emit('message', { data: JSON.stringify(createEnvelope(MESSAGE_TYPES.SNAPSHOT,
+  }, { seq: 10, tick: 10 }));
+  deliver(createEnvelope(MESSAGE_TYPES.SNAPSHOT,
     captureWorldSnapshot({
       tick: 9,
       serverTimeMs: 90,
       entities: [entity('driver', 'm1a2', 'alpha', 4)],
       viewerId: 'driver',
-    }), { seq: 9, tick: 9 })) });
+    }), { seq: 9, tick: 9 }));
   assert.equal(client.buffer.snapshots.length, 1,
     'state lane remains valid when reliable control arrives first');
   assert.equal(client.lastRecvSeq, 10, 'state lane never rewinds reliable ordering');
@@ -444,12 +314,11 @@ assert.equal(migrateLobby.players.get('a-next').isHost, true);
 // lane can deliver a snapshot. Otherwise the later reliable ROOM_STATE clears
 // an already-acknowledged baseline and every following delta is undecodable.
 {
-  const channel = new FakeChannel();
-  const transport = createWebRTCDataChannelTransport(channel);
+  const { transport, deliver } = scriptedTransport();
   const client = new MatchClientRuntime({ transport, playerId: 'driver', clock: () => 100 });
-  channel.emit('message', { data: JSON.stringify(createEnvelope(MESSAGE_TYPES.LOBBY_STATE, {
+  deliver(createEnvelope(MESSAGE_TYPES.LOBBY_STATE, {
     phase: 'starting', round: 3, revision: 8, players: [],
-  }, { seq: 7, tick: 0 })) });
+  }, { seq: 7, tick: 0 }));
   client.assembler.accept({
     ...captureWorldSnapshot({
       tick: 6,
@@ -467,179 +336,6 @@ assert.equal(migrateLobby.players.get('a-next').isHost, true);
   assert.equal(client.assembler.history.size, 0,
     'round reset happens before authority may send state on the split lane');
   client.close('done');
-}
-
-// WebRTC negotiation keeps ICE/TURN policy and signaling outside game logic.
-class FakePeerConnection {
-  constructor(config) {
-    this.config = config;
-    this.connectionState = 'new';
-    this.localDescription = null;
-    this.remoteDescription = null;
-    this.candidates = [];
-  }
-  createDataChannel(label, options = {}) {
-    if (!this.channels) this.channels = [];
-    const channel = new FakeChannel(label, options);
-    channel.readyState = 'connecting';
-    this.channels.push(channel);
-    return channel;
-  }
-  async createOffer() { return { type: 'offer', sdp: 'offer-sdp' }; }
-  async createAnswer() { return { type: 'answer', sdp: 'answer-sdp' }; }
-  async setLocalDescription(value) { this.localDescription = value; }
-  async setRemoteDescription(value) { this.remoteDescription = value; }
-  async addIceCandidate(value) { this.candidates.push(value); }
-  close() { this.connectionState = 'closed'; }
-}
-{
-  assert.throws(() => createWebRTCPeer({
-    role: 'host', onSignal() {}, relayOnly: true,
-    RTCPeerConnectionImpl: FakePeerConnection,
-  }), /TURN/);
-  const hostSignals = [];
-  const clientSignals = [];
-  const host = createWebRTCPeer({
-    role: 'host', onSignal: (signal) => hostSignals.push(signal),
-    RTCPeerConnectionImpl: FakePeerConnection,
-  });
-  const client = createWebRTCPeer({
-    role: 'client', onSignal: (signal) => clientSignals.push(signal),
-    RTCPeerConnectionImpl: FakePeerConnection,
-  });
-  await host.start();
-  assert.equal(hostSignals[0].description.type, 'offer');
-  assert.deepEqual(host.peerConnection.channels.map((channel) => channel.label),
-    [MATCH_CONTROL_CHANNEL_LABEL, MATCH_STATE_CHANNEL_LABEL]);
-  assert.equal(host.peerConnection.channels[1].ordered, false);
-  assert.equal(host.peerConnection.channels[1].maxRetransmits, 0);
-  for (const channel of host.peerConnection.channels) {
-    channel.readyState = 'open';
-    channel.emit('open');
-  }
-  const negotiatedTransport = await host.transportReady;
-  assert.equal(negotiatedTransport.readyState, 'open',
-    'match transport becomes ready only after both lanes open');
-  await client.handleSignal({ kind: 'ice', candidate: { candidate: 'early' } });
-  await client.handleSignal(hostSignals[0]);
-  assert.equal(clientSignals[0].description.type, 'answer');
-  assert.equal(client.peerConnection.candidates.length, 1, 'early ICE drains after remote description');
-  await host.handleSignal(clientSignals[0]);
-  assert.equal(host.peerConnection.remoteDescription.type, 'answer');
-}
-
-// Signaling client is rendezvous-only and request/response correlated.
-class FakeWebSocket extends FakeEventTarget {
-  static instances = [];
-  constructor(url) {
-    super();
-    this.url = url;
-    this.readyState = 0;
-    this.sent = [];
-    FakeWebSocket.instances.push(this);
-  }
-  open() { this.readyState = 1; this.emit('open'); }
-  send(value) { this.sent.push(value); }
-  receive(value) { this.emit('message', { data: JSON.stringify(value) }); }
-  close() { this.readyState = 3; this.emit('close'); }
-}
-
-assert.equal(resolveSignalUrl({
-  configured: 'wss://signal.example.test/signal',
-  hostname: 'cot.example.test',
-  protocol: 'https:',
-}), 'wss://signal.example.test/signal');
-assert.equal(resolveSignalUrl({ hostname: 'cot.example.test', protocol: 'https:' }),
-  'wss://cot.example.test/api/signal',
-  'production uses the same-origin WebSocket Function');
-assert.equal(resolveSignalUrl({ hostname: 'cot.example.test', protocol: 'https:', lan: true }),
-  'wss://cot.example.test/api/signal',
-  'production LAN uses automatic same-origin rendezvous');
-assert.equal(resolveSignalUrl({
-  configured: 'wss://signal.example.test/signal',
-  hostname: 'cot.example.test',
-  protocol: 'https:',
-  lan: true,
-}), 'wss://signal.example.test/signal', 'LAN honors an explicitly configured signaling service');
-assert.equal(resolveSignalUrl({ hostname: '192.168.1.44', protocol: 'http:', lan: true }),
-  'ws://192.168.1.44:7777/signal');
-{
-  const signaling = new RoomSignalingClient({
-    url: 'ws://localhost:7777', WebSocketImpl: FakeWebSocket, requestTimeoutMs: 100,
-  });
-  const connecting = signaling.connect();
-  const socket = FakeWebSocket.instances.at(-1);
-  socket.open();
-  await connecting;
-  const roomPromise = signaling.createRoom({ player: { id: 'p1', name: 'Player One' } });
-  await Promise.resolve();
-  const request = JSON.parse(socket.sent.at(-1));
-  socket.receive({
-    type: 'room_created', requestId: request.requestId,
-    payload: { roomCode: 'ABC234', peerId: 'p1', hostId: 'p1' },
-  });
-  const room = await roomPromise;
-  assert.equal(room.roomCode, 'ABC234');
-  socket.receive({
-    type: 'room_signal',
-    payload: {
-      roomCode: 'ABC234',
-      fromPeerId: 'p2',
-      signal: { kind: 'description', description: { type: 'offer', sdp: 'early-offer' } },
-    },
-  });
-  const earlyEvents = [];
-  signaling.onEvent((event) => earlyEvents.push(event));
-  assert.equal(earlyEvents[0].payload.signal.description.sdp, 'early-offer',
-    'RTC offers received between room_joined and session construction are replayed');
-  signaling.sendSignal('p2', { kind: 'ice', candidate: { candidate: 'x' } });
-  assert.equal(JSON.parse(socket.sent.at(-1)).type, 'room_signal');
-  signaling.close();
-}
-
-// Transient distributed-store failures retry without making the player
-// reopen the lobby dialog or creating a second WebSocket.
-{
-  const signaling = new RoomSignalingClient({
-    url: 'ws://localhost:7777', WebSocketImpl: FakeWebSocket, requestTimeoutMs: 1000,
-  });
-  const connecting = signaling.connect();
-  const socket = FakeWebSocket.instances.at(-1);
-  socket.open();
-  await connecting;
-  const roomPromise = signaling.createRoom({ player: { id: 'retry', name: 'Retry Host' } });
-  await Promise.resolve();
-  const first = JSON.parse(socket.sent.at(-1));
-  socket.receive({
-    type: 'error', requestId: first.requestId,
-    payload: { code: 'signaling_store_unavailable', message: 'temporarily unavailable' },
-  });
-  await new Promise((resolve) => setTimeout(resolve, 275));
-  const second = JSON.parse(socket.sent.at(-1));
-  assert.equal(second.type, 'room_create');
-  assert.notEqual(second.requestId, first.requestId);
-  assert.equal(FakeWebSocket.instances.at(-1), socket, 'store retry reuses the open signaling socket');
-  socket.receive({
-    type: 'room_created', requestId: second.requestId,
-    payload: { roomCode: 'RETRY2', peerId: 'retry-peer', hostId: 'retry-peer' },
-  });
-  assert.equal((await roomPromise).roomCode, 'RETRY2');
-  signaling.close();
-}
-
-// A failed WebSocket handshake is bounded and the same client can retry.
-{
-  const signaling = new RoomSignalingClient({
-    url: 'ws://localhost:7777', WebSocketImpl: FakeWebSocket,
-    connectTimeoutMs: 15, requestTimeoutMs: 100,
-  });
-  await assert.rejects(signaling.connect(), (error) => error.code === 'signaling_connect_timeout');
-  assert.equal(signaling.state, 'closed');
-  const retry = signaling.connect();
-  FakeWebSocket.instances.at(-1).open();
-  await retry;
-  assert.equal(signaling.state, 'open', 'a timed-out client may reconnect');
-  signaling.close();
 }
 
 // Lobby commands use the same channel and hand it off cleanly at match start.

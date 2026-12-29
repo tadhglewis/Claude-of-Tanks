@@ -99,13 +99,11 @@ function createPersistentRoomController(session) {
       });
       return serializeLobby(lobby);
     },
-    markPlaying() { markLobbyRoundPlaying(lobby); },
-    finish(outcome) { finishLobbyRound(lobby, outcome); },
+    markPlaying() { markLobbyRoundPlaying(lobby); session.phaseChanged?.(); },
+    finish(outcome) { finishLobbyRound(lobby, outcome); session.phaseChanged?.(); },
     remove(playerId, reason = 'left') {
       removeLobbyPlayer(lobby, playerId);
-      const rtcPeer = session.peers?.get?.(String(playerId));
-      rtcPeer?.close?.(reason);
-      session.peers?.delete?.(String(playerId));
+      session.removePeer?.(playerId, reason);
     },
     rejoin(playerId, player = {}) {
       if (lobby.phase !== 'waiting') {
@@ -114,7 +112,7 @@ function createPersistentRoomController(session) {
         });
       }
       if (!lobby.players.has(String(playerId))) {
-        addLobbyPlayer(lobby, { id: String(playerId), name: player.name || 'Player' });
+        addLobbyPlayer(lobby, { ...player, id: String(playerId), name: player.name || 'Player' });
       }
       return serializeLobby(lobby);
     },
@@ -127,7 +125,7 @@ function createPersistentRoomController(session) {
 
 /**
  * Switch a browser-hosted room from lobby messages to authoritative match
- * messages without replacing its established WebRTC channels.
+ * messages without replacing its open transports.
  */
 export function beginPrivateHostMatch({
   session,
@@ -141,8 +139,8 @@ export function beginPrivateHostMatch({
     throw new TypeError('private host session is required');
   }
   const hostId = String(session.roomInfo.peerId);
-  const mapId = resolvePrivateMatchMap(lobby);
-  const players = buildPrivateMatchPlayers(lobby);
+  let mapId = resolvePrivateMatchMap(lobby);
+  let players = buildPrivateMatchPlayers(lobby);
   let simulation = simulationFactory({
     players,
     mapId,
@@ -159,7 +157,12 @@ export function beginPrivateHostMatch({
     roomController,
     maxCatchUpTicks: 6,
   });
-  session.bindMatchRuntime?.(host);
+  session.bindBattle?.({
+    host,
+    get simulation() { return simulation; },
+    get mapId() { return mapId; },
+    get players() { return players; },
+  });
   // The browser host's local player does not need an emulated network hop.
   // Keep the same protocol/runtime seam, but deliver its in-process envelopes
   // synchronously and zero-copy so host rendering never waits on microtasks.
@@ -190,7 +193,7 @@ export function beginPrivateHostMatch({
     kind: lobby.mode || 'private',
     role: 'host',
     playerId: hostId,
-    mapId,
+    get mapId() { return mapId; },
     get simulation() { return simulation; },
     host,
     client,
@@ -202,15 +205,16 @@ export function beginPrivateHostMatch({
     sendRoomChat(text) { return client.sendRoomChat(text); },
     prepareRound({ lobbyState: nextLobby, worldCollision: nextCollision = null } = {}) {
       const next = validateStartingLobby(nextLobby);
-      const nextMapId = resolvePrivateMatchMap(next);
+      mapId = resolvePrivateMatchMap(next);
+      players = buildPrivateMatchPlayers(next);
       simulation = simulationFactory({
-        players: buildPrivateMatchPlayers(next),
-        mapId: nextMapId,
+        players,
+        mapId,
         seed: next.matchSeed,
         worldCollision: nextCollision,
       });
       host.replaceSimulation(simulation, { round: Number(next.round) || 1 });
-      return { mapId: nextMapId, simulation };
+      return { mapId, simulation };
     },
     advance(elapsedMs, input = null) {
       if (input) client.submitInput(input, host.tick);
@@ -226,8 +230,8 @@ export function beginPrivateHostMatch({
   };
 }
 
-/** Switch a joined peer's established WebRTC channel into match mode. */
-export async function beginPrivateClientMatch({ session, playerId, lobbyState } = {}) {
+/** Switch a joined player's open transport into match mode. */
+export async function beginPrivateClientMatch({ session, playerId, lobbyState, entry = null } = {}) {
   if (!session || (typeof session.takeMatchClient !== 'function' &&
       typeof session.takeMatchTransport !== 'function')) {
     throw new TypeError('private client session is required');
@@ -237,6 +241,7 @@ export async function beginPrivateClientMatch({ session, playerId, lobbyState } 
   let client;
   if (typeof session.takeMatchClient === 'function') {
     client = await session.takeMatchClient();
+    if (entry) client.control(entry.entityId);
   } else {
     const transport = maybeCreateAdverseNetworkTransport(await session.takeMatchTransport());
     client = new MatchClientRuntime({ transport, playerId: id });
@@ -246,7 +251,7 @@ export async function beginPrivateClientMatch({ session, playerId, lobbyState } 
     kind: session.roomInfo && session.roomInfo.mode || 'private',
     role: 'client',
     playerId: id,
-    mapId: lobbyState ? resolvePrivateMatchMap(lobbyState) : null,
+    mapId: entry ? entry.mapId : lobbyState ? resolvePrivateMatchMap(lobbyState) : null,
     client,
     ready() { return client.readyForMatch(); },
     onRoomState(listener) { return client.onRoomState(listener); },

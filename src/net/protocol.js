@@ -45,8 +45,7 @@ export const MESSAGE_TYPES = Object.freeze({
 });
 
 const MESSAGE_TYPE_SET = new Set(Object.values(MESSAGE_TYPES));
-const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const ROOM_CODE_LENGTH = 6;
+export const ROOM_CODE_LENGTH = 5;
 const MAX_SEQUENCE = 0x7fffffff;
 const MIN_AIM_DISTANCE_M = 0.01;
 const MAX_AIM_DISTANCE_M = 2000;
@@ -82,35 +81,7 @@ export function normalizeRoomCode(value) {
   return String(value || '')
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '')
-    .replace(/[01IO]/g, (char) => ({ 0: 'Q', 1: 'L', I: 'L', O: 'Q' })[char])
     .slice(0, ROOM_CODE_LENGTH);
-}
-
-function cryptoUnit() {
-  const cryptoApi = globalThis.crypto;
-  if (!cryptoApi || typeof cryptoApi.getRandomValues !== 'function') {
-    throw new ProtocolError('secure_random_unavailable',
-      'room creation requires crypto.getRandomValues or an injected RNG');
-  }
-  const word = new Uint32Array(1);
-  cryptoApi.getRandomValues(word);
-  return word[0] / 0x100000000;
-}
-
-/**
- * Create a readable, collision-resistant-enough room code for signaling.
- * Production callers use Web Crypto; deterministic tests inject `rng`.
- */
-export function createRoomCode(rng = cryptoUnit) {
-  let out = '';
-  for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
-    const unit = assertFiniteNumber(rng(), 'rng()');
-    if (unit < 0 || unit >= 1) {
-      throw new ProtocolError('invalid_rng', 'rng() must return a value in [0, 1)');
-    }
-    out += ROOM_CODE_ALPHABET[(unit * ROOM_CODE_ALPHABET.length) | 0];
-  }
-  return out;
 }
 
 /**

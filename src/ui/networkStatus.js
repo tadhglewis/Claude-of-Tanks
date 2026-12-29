@@ -18,7 +18,7 @@ function ensureStyle() {
   document.head.appendChild(style);
 }
 
-/** Small fail-visible reconnect banner for dedicated network battles. */
+/** Small fail-visible reconnect banner for battles with other players. */
 export function createNetworkStatus() {
   ensureStyle();
   const root = document.createElement('div');

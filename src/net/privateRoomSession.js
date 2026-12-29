@@ -1,203 +1,249 @@
-import { createLobby } from './lobby.js';
+import { LOBBY_PHASES, createLobby, seatLobbyPlayer, serializeLobby } from './lobby.js';
 import { LobbyHostRuntime } from './lobbyRuntime.js';
-import { createWebRTCPeer } from './webrtcPeer.js';
 import { MatchClientRuntime } from './matchRuntime.js';
 import { maybeCreateAdverseNetworkTransport } from './adverseNetworkTransport.js';
+import { MESSAGE_TYPES, createEnvelope } from './protocol.js';
+import { RoomWire, createConnectionId } from './roomTransport.js';
 
-/**
- * Compose signaling, one WebRTC peer per remote participant, and canonical
- * lobby policy for a browser-hosted LAN/private room.
- */
+/** How many people play together. Bots take the other places. */
+export const MAX_ROOM_PLAYERS = 4;
+const JOIN = 'tank-join';
+const HOST = 'tank-host';
+const ENTER = 'tank-enter';
+const WAIT = 'tank-wait';
+const CONNECT_TIMEOUT_MS = 12_000;
+
+function roomInfoOf(room, mode) {
+  return {
+    peerId: room.me.id,
+    hostId: room.host?.id || room.me.id,
+    roomCode: room.code,
+    maxPlayers: MAX_ROOM_PLAYERS,
+    mode,
+  };
+}
+
+/** The lobby and the match of the player who hosts a Devs Listened room. */
 export class PrivateRoomHostSession {
   constructor({
-    signaling,
-    roomInfo,
-    hostName,
+    room,
+    mode = 'private',
     hostSpecId = null,
     hostEquipment = [],
     hostCamo = 'factory',
     mapId = 'random',
     teamSize = 2,
-    iceServers = [],
-    relayOnly = false,
-    RTCPeerConnectionImpl = null,
     isVehicleAllowed = () => true,
     isCamoAllowed = () => true,
     isMapAllowed = () => true,
     onStart = null,
     onError = null,
   } = {}) {
-    if (!signaling || !roomInfo || !roomInfo.peerId || !roomInfo.roomCode) {
-      throw new TypeError('signaling and created room info are required');
-    }
-    this.signaling = signaling;
-    this.roomInfo = roomInfo;
-    this.iceServers = iceServers;
-    this.relayOnly = relayOnly;
-    this.RTCPeerConnectionImpl = RTCPeerConnectionImpl;
+    if (!room?.me || !room.code) throw new TypeError('an open room is required');
+    this.room = room;
+    this.role = 'host';
+    this.roomInfo = roomInfoOf(room, mode);
     this.isVehicleAllowed = isVehicleAllowed;
     this.isCamoAllowed = isCamoAllowed;
     this.isMapAllowed = isMapAllowed;
     this.onError = onError;
-    this.peers = new Map();
-    this.matchRuntime = null;
+    this.battle = null;
+    this.closed = false;
+    /** Players who came at a moment when nobody can enter, such as while a battle loads. */
+    this.waiting = new Map();
     this.lobby = createLobby({
-      roomCode: roomInfo.roomCode,
-      hostId: roomInfo.peerId,
-      hostName,
+      roomCode: room.code,
+      hostId: room.me.id,
+      hostName: room.me.name,
       hostSpecId,
       hostEquipment,
       hostCamo,
-      maxPlayers: roomInfo.maxPlayers || 14,
-      mode: roomInfo.mode || 'private',
+      maxPlayers: MAX_ROOM_PLAYERS,
+      mode,
       mapId,
       teamSize,
     });
     this.runtime = new LobbyHostRuntime({
-      lobby: this.lobby,
-      isVehicleAllowed,
-      isCamoAllowed,
-      isMapAllowed,
-      onStart,
+      lobby: this.lobby, isVehicleAllowed, isCamoAllowed, isMapAllowed, onStart,
     });
-    this.unsubscribeSignal = signaling.onEvent((message) => this.#event(message));
+    this.wire = new RoomWire(room);
+    this.unsubscribe = [
+      room.on(JOIN, (request, from) => this.#join(from, request)),
+      room.on('leave', (player) => this.waiting.delete(player.id)),
+      this.runtime.onState(() => this.#describe()),
+    ];
+    // For players who were here before this lobby, such as when the last host left.
+    room.send(HOST, {});
+    this.#describe();
   }
 
-  #fail(error) {
-    if (this.onError) this.onError(error);
+  /** What the list of public battles says about this one. */
+  #describe() {
+    if (this.closed || this.lobby.mode !== 'public') return;
+    const about = {
+      map: this.battle?.mapId || this.lobby.mapId,
+      size: this.lobby.teamSize,
+      playing: this.lobby.phase !== LOBBY_PHASES.WAITING,
+    };
+    const text = JSON.stringify(about);
+    if (text === this.described) return;
+    this.described = text;
+    this.room.makePublic(about);
   }
 
-  #event(message) {
-    if (!message || !message.payload || message.payload.roomCode !== this.roomInfo.roomCode) return;
-    if (message.type === 'peer_joined') {
-      this.#joinPeer(message.payload).catch((error) => this.#fail(error));
-    } else if (message.type === 'room_signal') {
-      const session = this.peers.get(message.payload.fromPeerId);
-      if (session) session.handleSignal(message.payload.signal).catch((error) => this.#fail(error));
-    } else if (message.type === 'peer_left') {
-      const session = this.peers.get(message.payload.peerId);
-      if (session) session.close('peer_left');
-      this.peers.delete(message.payload.peerId);
-      this.runtime.detachPeer(message.payload.peerId, 'peer_left');
-    }
+  #join(from, request) {
+    if (this.closed || !from || from.isMe || typeof request?.connection !== 'string') return;
+    this.waiting.set(from.id, request);
+    this.#admit(from.id);
   }
 
-  async #joinPeer({ peerId, player }) {
-    if (this.peers.has(peerId)) {
-      this.peers.get(peerId).close('peer_replaced');
-      this.peers.delete(peerId);
-    }
-    const session = createWebRTCPeer({
-      role: 'host',
-      iceServers: this.iceServers,
-      relayOnly: this.relayOnly,
-      RTCPeerConnectionImpl: this.RTCPeerConnectionImpl,
-      onSignal: (signal) => this.signaling.sendSignal(peerId, signal),
-    });
-    this.peers.set(peerId, session);
-    await session.start();
-    const transport = await session.transportReady;
-    const cleanPlayer = { name: player && player.name || 'Player' };
-    if (this.matchRuntime) {
-      try {
-        this.matchRuntime.rejoinPeer({
-          peerId,
-          transport,
-          player: cleanPlayer,
-          metadata: { mode: this.roomInfo.mode || 'private' },
-        });
-      } catch (error) {
-        session.close(error?.code || 'room_rejoin_failed');
-        this.peers.delete(peerId);
-        throw error;
+  #admit(id) {
+    const request = this.waiting.get(id);
+    const from = this.room.find(id);
+    if (!request || !from) { this.waiting.delete(id); return; }
+    const player = { id, name: from.name, ...this.#selection(request.selection) };
+    try {
+      if (!this.battle) {
+        if (this.lobby.phase !== LOBBY_PHASES.WAITING) return;
+        const transport = this.wire.open(id, request.connection);
+        this.waiting.delete(id);
+        this.runtime.attachPeer({ peerId: id, transport, player });
+        return;
       }
-    } else {
-      this.runtime.attachPeer({ peerId, transport, player: cleanPlayer });
+      const { host, simulation, mapId, players } = this.battle;
+      if (this.lobby.phase === LOBBY_PHASES.WAITING) {
+        const transport = this.wire.open(id, request.connection);
+        this.waiting.delete(id);
+        host.rejoinPeer({ peerId: id, transport, player });
+        this.#greet(id);
+        return;
+      }
+      if (this.lobby.phase !== LOBBY_PHASES.PLAYING) return;
+      // Someone who loaded the page again still has a tank in this battle.
+      this.wire.links.get(id)?.close('peer_replaced');
+      const seat = simulation.takeSeat?.(id);
+      if (!seat) {
+        this.room.send(WAIT, { connection: request.connection }, id);
+        return;
+      }
+      const transport = this.wire.open(id, request.connection);
+      this.waiting.delete(id);
+      seatLobbyPlayer(this.lobby, player, seat.team);
+      this.room.send(ENTER, {
+        connection: request.connection,
+        entityId: seat.entityId,
+        mapId,
+        players: players.map((entry) => entry.id === seat.entityId
+          ? { ...entry, name: from.name } : entry),
+        lobby: serializeLobby(this.lobby),
+      }, id);
+      host.attachPeer({ peerId: id, transport, entityId: seat.entityId,
+        metadata: { mode: this.lobby.mode, name: from.name } });
+      this.#greet(id);
+      host.announceRoom();
+    } catch (error) {
+      this.waiting.delete(id);
+      if (this.onError) this.onError(error);
     }
   }
 
-  command(command) {
-    return this.runtime.command(this.roomInfo.peerId, command);
+  /** Their own hello was lost if they had to wait. A second one does nothing. */
+  #greet(id) {
+    this.battle.host.acceptPeerMessage(id,
+      createEnvelope(MESSAGE_TYPES.HELLO, { playerId: id, metadata: null }));
   }
 
-  /** Release open remote channels for AuthoritativeMatchRuntime attachment. */
-  takeMatchChannels() {
-    // Keep rendezvous listening after handoff. Gameplay never traverses this
-    // socket, but a browser that reloads after a round needs it to establish
-    // a fresh WebRTC channel into the still-live room.
-    return this.runtime.releaseTransports();
+  #selection(raw) {
+    const specId = String(raw?.specId || '');
+    const camo = String(raw?.camo || 'factory');
+    return {
+      specId: specId && this.isVehicleAllowed(specId) ? specId : null,
+      equipment: Array.isArray(raw?.equipment) ? raw.equipment : [],
+      camo: this.isCamoAllowed(camo) ? camo : 'factory',
+    };
   }
 
-  bindMatchRuntime(runtime) {
-    this.matchRuntime = runtime || null;
+  /** A battle started or ended, so whoever waits may be able to enter. */
+  phaseChanged() {
+    queueMicrotask(() => {
+      if (this.closed) return;
+      this.#describe();
+      for (const id of [...this.waiting.keys()]) this.#admit(id);
+    });
   }
 
-  close(reason = 'host_closed') {
-    if (this.unsubscribeSignal) this.unsubscribeSignal();
+  command(command) { return this.runtime.command(this.roomInfo.peerId, command); }
+
+  /** Give the open transports to the match. */
+  takeMatchChannels() { return this.runtime.releaseTransports(); }
+
+  bindBattle(battle) { this.battle = battle || null; }
+
+  removePeer(playerId, reason) { this.wire.links.get(String(playerId))?.close(reason); }
+
+  /** Stop, but stay in the room: someone else hosts it now. */
+  detach(reason = 'host_changed') {
+    if (this.closed) return false;
+    this.closed = true;
+    for (const stop of this.unsubscribe) stop();
+    this.waiting.clear();
     this.runtime.close(reason);
-    for (const session of this.peers.values()) session.close(reason);
-    this.peers.clear();
-    this.signaling.close(reason);
+    this.battle?.host.close(reason);
+    this.wire.close(reason);
+    return true;
   }
+
+  close(reason = 'host_closed') { if (this.detach(reason)) this.room.leave(); }
 }
 
+/** The side of a player who joined someone else's room. */
 export class PrivateRoomClientSession {
   constructor({
-    signaling,
-    roomInfo,
-    iceServers = [],
-    relayOnly = false,
-    RTCPeerConnectionImpl = null,
-    onError = null,
+    room,
+    mode = 'private',
+    selection = {},
+    onEnter = null,
+    onWait = null,
+    timeoutMs = CONNECT_TIMEOUT_MS,
   } = {}) {
-    if (!signaling || !roomInfo || !roomInfo.peerId || !roomInfo.hostId) {
-      throw new TypeError('signaling and joined room info are required');
-    }
-    this.signaling = signaling;
-    this.roomInfo = roomInfo;
-    this.onError = onError;
-    this.runtime = null;
-    this.peer = createWebRTCPeer({
-      role: 'client',
-      iceServers,
-      relayOnly,
-      RTCPeerConnectionImpl,
-      onSignal: (signal) => signaling.sendSignal(roomInfo.hostId, signal),
+    if (!room?.me || !room.host || room.isHost) throw new TypeError('a room with another host is required');
+    this.room = room;
+    this.role = 'client';
+    this.roomInfo = roomInfoOf(room, mode);
+    this.closed = false;
+    const connection = createConnectionId();
+    this.wire = new RoomWire(room);
+    this.runtime = new MatchClientRuntime({
+      transport: this.wire.open(room.host.id, connection),
+      playerId: room.me.id,
     });
-    this.unsubscribeSignal = signaling.onEvent((message) => {
-      if (message && message.type === 'room_signal' && message.payload &&
-          message.payload.roomCode === roomInfo.roomCode &&
-          message.payload.fromPeerId === roomInfo.hostId) {
-        this.peer.handleSignal(message.payload.signal).catch((error) => {
-          if (this.onError) this.onError(error);
-        });
-      } else if (message && message.type === 'room_closed' && message.payload &&
-                 message.payload.roomCode === roomInfo.roomCode) {
-        this.close(message.payload.reason || 'room_closed');
-      }
-    });
-    this.ready = this.peer.transportReady.then((transport) => {
-      const client = new MatchClientRuntime({ transport, playerId: roomInfo.peerId });
-      client.connect({ mode: roomInfo.mode || 'private', phase: 'lobby' });
-      this.runtime = client;
-      return {
-        onState: (listener) => client.onRoomState(listener),
-        submit: (command) => client.submitRoomCommand(command),
-        get errors() { return client.errors; },
-        get closed() { return client.closed; },
-      };
-    });
+    let settle;
+    let fail;
+    this.ready = new Promise((resolve, reject) => { settle = resolve; fail = reject; });
+    this.ready.catch(() => {});
+    this.fail = fail;
+    this.timer = setTimeout(() => fail(new Error('The host doesn’t answer. Try again in a moment.')), timeoutMs);
+    const connected = () => { clearTimeout(this.timer); settle(this); };
+    this.unsubscribe = [
+      this.runtime.onRoomState(connected),
+      room.on(WAIT, (data, from) => {
+        if (!from.isHost || data?.connection !== connection) return;
+        connected();
+        if (onWait) onWait();
+      }),
+      room.on(ENTER, (data, from) => {
+        if (!from.isHost || data?.connection !== connection || !Array.isArray(data.players)) return;
+        connected();
+        if (onEnter) onEnter(data);
+      }),
+    ];
+    room.send(JOIN, { connection, selection }, 'host');
+    this.runtime.connect({ mode, phase: 'lobby' });
   }
 
-  async submit(command) {
-    await this.ready;
-    return this.runtime.submitRoomCommand(command);
-  }
+  onState(listener) { return this.runtime.onRoomState(listener); }
 
-  async takeMatchTransport() {
-    await this.ready;
-    return this.runtime.transport;
-  }
+  submit(command) { return this.runtime.submitRoomCommand(command); }
 
   async takeMatchClient() {
     await this.ready;
@@ -205,14 +251,25 @@ export class PrivateRoomClientSession {
       const wrapped = maybeCreateAdverseNetworkTransport(this.runtime.transport);
       if (wrapped !== this.runtime.transport) this.runtime.replaceTransport(wrapped);
     }
-    this.runtime.beginMatchHandshake({ mode: this.roomInfo.mode || 'private' });
+    this.runtime.beginMatchHandshake({ mode: this.roomInfo.mode });
     return this.runtime;
   }
 
-  close(reason = 'client_closed') {
-    if (this.unsubscribeSignal) this.unsubscribeSignal();
-    if (this.runtime && !this.runtime.closed) this.runtime.close(reason);
-    this.peer.close(reason);
-    this.signaling.close(reason);
+  /** Stop, but stay in the room: there is a new lobby in it. */
+  detach(reason = 'host_changed') {
+    if (this.closed) return false;
+    this.closed = true;
+    clearTimeout(this.timer);
+    this.fail(new Error('The room closed.'));
+    for (const stop of this.unsubscribe) stop();
+    this.wire.close(reason);
+    return true;
   }
+
+  close(reason = 'client_closed') { if (this.detach(reason)) this.room.leave(); }
+}
+
+/** Runs when whoever hosts the room opened a lobby. Returns a function that stops it. */
+export function onLobbyOpened(room, run) {
+  return room.on(HOST, (_data, from) => { if (from?.isHost) run(); });
 }

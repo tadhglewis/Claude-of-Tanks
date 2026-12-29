@@ -50,6 +50,8 @@ const MAX_ROOM_CHAT_HISTORY = 48;
 const ROOM_CHAT_COOLDOWN_MS = 650;
 const ROOM_CHAT_BURST_WINDOW_MS = 10_000;
 const ROOM_CHAT_BURST_LIMIT = 8;
+/** How long the host waits for others whose screen still loads. A bot drives for them until it has. */
+const LATE_MS = 20_000;
 const SEQUENCE_RANGE = 0x80000000;
 
 function sequenceDistance(latest, previous) {
@@ -115,6 +117,7 @@ export class AuthoritativeMatchRuntime {
     this.peers = new Map();
     this.closed = false;
     this.matchStarted = false;
+    this.hostReadyTick = null;
     this.roomRound = Number(roomController?.state()?.round) || 0;
     this.roundPending = false;
     this.roundFinished = false;
@@ -133,7 +136,7 @@ export class AuthoritativeMatchRuntime {
     };
   }
 
-  attachPeer({ peerId, transport, metadata = null } = {}) {
+  attachPeer({ peerId, transport, metadata = null, entityId = null } = {}) {
     if (this.closed) throw new Error('match runtime is closed');
     const id = String(peerId || '').trim();
     if (!id) throw new TypeError('peerId is required');
@@ -144,6 +147,8 @@ export class AuthoritativeMatchRuntime {
     }
     const peer = {
       id,
+      // Whoever enters in the middle of a battle drives a bot's tank until it ends.
+      entityId: String(entityId || id),
       transport,
       metadata,
       input: null,
@@ -172,7 +177,7 @@ export class AuthoritativeMatchRuntime {
     }
     this.peers.set(id, peer);
     if (typeof this.simulation.onPeerJoin === 'function') {
-      this.simulation.onPeerJoin({ peerId: id, metadata });
+      this.simulation.onPeerJoin({ peerId: peer.entityId, metadata });
     }
     return () => this.detachPeer(id, 'detached');
   }
@@ -207,7 +212,7 @@ export class AuthoritativeMatchRuntime {
     if (peer.unsubscribeMessage) peer.unsubscribeMessage();
     if (peer.unsubscribeClose) peer.unsubscribeClose();
     if (typeof this.simulation.onPeerLeave === 'function') {
-      this.simulation.onPeerLeave({ peerId: id, reason });
+      this.simulation.onPeerLeave({ peerId: peer.entityId, reason });
     }
     if (!this.closed && this.roomController?.remove) {
       this.roomController.remove(id, reason);
@@ -297,7 +302,7 @@ export class AuthoritativeMatchRuntime {
           } else if (!peer.ready) {
             peer.ready = true;
             if (typeof this.simulation.onPeerReady === 'function') {
-              this.simulation.onPeerReady({ peerId: peer.id, metadata: peer.metadata });
+              this.simulation.onPeerReady({ peerId: peer.entityId, metadata: peer.metadata });
             }
           }
           break;
@@ -368,6 +373,7 @@ export class AuthoritativeMatchRuntime {
     const room = this.roomController.state();
     const sender = room?.players?.find((player) => String(player.id) === peer.id);
     if (!sender) throw new ProtocolError('unknown_player', 'chat sender is not in this room');
+    if (room.mode === 'public') throw new ProtocolError('chat_off', 'there is no chat between strangers');
     peer.chatLastAtMs = nowMs;
     peer.chatWindowCount++;
     const message = {
@@ -386,8 +392,12 @@ export class AuthoritativeMatchRuntime {
     }
   }
 
+  /** Tell everyone who is in the room, after someone entered during a battle. */
+  announceRoom() { return this.#broadcastRoomState(); }
+
   #resetPeerForRound(peer) {
     peer.ready = false;
+    peer.entityId = peer.id;
     peer.input = null;
     peer.lastInputSeq = null;
     peer.lastInputEnvelopeSeq = null;
@@ -514,6 +524,16 @@ export class AuthoritativeMatchRuntime {
             return !!peer && peer.welcomed && peer.ready;
           })
           : [...this.peers.values()].some((peer) => peer.welcomed && peer.ready);
+        const host = this.peers.get(String(this.roomController?.state()?.hostId));
+        if (host?.ready) this.hostReadyTick ??= this.tick;
+        if (!this.matchStarted && this.hostReadyTick != null &&
+            (this.tick - this.hostReadyTick) * this.tickMs > LATE_MS) {
+          this.matchStarted = true;
+          for (const id of requiredIds) {
+            if (!this.peers.get(id)?.ready) this.simulation.onPeerLate?.({ peerId: id });
+          }
+        }
+        if (this.matchStarted) this.hostReadyTick = null;
         if (this.matchStarted && typeof this.simulation.onMatchReady === 'function') {
           this.simulation.onMatchReady({ tick: this.tick, timeMs: this.timeMs });
         }
@@ -536,7 +556,7 @@ export class AuthoritativeMatchRuntime {
               actionBits: peer.actionBitsQueued | peer.input.actionBits,
             }
             : peer.input;
-          inputs.set(peer.id, input);
+          inputs.set(peer.entityId, input);
           peer.fireQueued = false;
           peer.actionBitsQueued = 0;
           if (peer.input?.actionBits) peer.input = { ...peer.input, actionBits: 0 };
@@ -572,7 +592,7 @@ export class AuthoritativeMatchRuntime {
       const snapshot = this.simulation.snapshot({
         tick: this.tick,
         serverTimeMs: this.timeMs,
-        viewerId: peer.id,
+        viewerId: peer.entityId,
         ackInputSeq: peer.lastInputSeq == null ? null : peer.lastInputSeq,
       });
       if (this.roomController) {
@@ -974,7 +994,7 @@ export class MatchClientRuntime {
     // any snapshot can be assembled, so the later ROOM_STATE cannot clear a
     // baseline that authority has already seen acknowledged.
     const pendingRound = Number(this.roomState?.round);
-    if (this.roomState?.phase === 'starting' &&
+    if ((this.roomState?.phase === 'starting' || this.roomState?.phase === 'playing') &&
         Number.isSafeInteger(pendingRound) && pendingRound > this.roomRound) {
       this.resetForRound(pendingRound);
     }
@@ -989,9 +1009,13 @@ export class MatchClientRuntime {
     return this.connect(metadata);
   }
 
+  /** Which tank this player drives. It is a bot's after entering during a battle. */
+  control(entityId) { this.buffer.immediateEntityId = String(entityId); }
+
   resetForRound(round) {
     if (!Number.isSafeInteger(round) || round < 1) return false;
     this.roomRound = round;
+    this.control(this.playerId);
     this.buffer.clear();
     this.assembler.clear();
     this.pendingEventBatches.length = 0;
@@ -1022,6 +1046,9 @@ export class MatchClientRuntime {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
   }
+
+  /** Forget what happened before a player who enters during a battle could see it. */
+  skipEvents() { this.pendingEventBatches.length = 0; }
 
   /** Drain reliable event batches only after presentation has reached them. */
   drainEventsThrough(tick, target = []) {

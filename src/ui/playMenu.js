@@ -1,17 +1,16 @@
 /**
- * Battle-mode picker and private/LAN/ranked lobby presentation.
+ * Battle-mode picker, public battles, and the lobby of a room.
  *
- * This module owns the room-entry interface and translates user actions into
- * signaling/lobby commands. Canonical lobby and match state remain in src/net;
- * the menu renders that state and hands established sessions to main.js.
+ * Rooms come from Devs Listened: it connects the players, makes the invite
+ * link, and lists the public battles. Canonical lobby and match state remain
+ * in src/net; the menu renders that state and hands sessions to main.js.
  */
-import { PrivateRoomClientSession, PrivateRoomHostSession } from '../net/privateRoomSession.js';
-import { RoomSignalingClient } from '../net/signalingClient.js';
-import { resolveSignalUrl } from '../net/signalEndpoint.js';
+import {
+  MAX_ROOM_PLAYERS, PrivateRoomClientSession, PrivateRoomHostSession, onLobbyOpened,
+} from '../net/privateRoomSession.js';
 import { serializeLobby } from '../net/lobby.js';
-import { automaticPlayerName, normalizePlayerName } from '../net/playerNames.js';
-import { normalizeRoomCode } from '../net/protocol.js';
-import { createRoomInviteUrl, roomInviteTitle } from '../net/roomInvite.js';
+import { normalizePlayerName } from '../net/playerNames.js';
+import { ROOM_CODE_LENGTH, normalizeRoomCode } from '../net/protocol.js';
 import { ensureFonts, FONT_STACK, FONT_COND } from './fonts.js';
 import { iconUrl } from './icons.js';
 import { uiIconSVG } from './uiIcons.js';
@@ -19,33 +18,19 @@ import { ensureStyle } from './dom.js';
 import { createRandomMapMosaic } from './randomPreviews.js';
 
 const STYLE_ID = 'cot-play-menu-style';
-const PLAYER_ID_KEY = 'cot.player.id.v1';
 const PLAYER_NAME_KEY = 'cot.player.name.v1';
 const ROOM_SIZE_KEY = 'cot.room.size.v1';
-const PUBLIC_STUN_SERVERS = Object.freeze([{
-  urls: [
-    'stun:stun.cloudflare.com:3478',
-    'stun:stun.cloudflare.com:53',
-    'stun:stun.l.google.com:19302',
-  ],
-}]);
-
-let rankedServiceModulePromise = null;
-function loadRankedServiceModule() {
-  if (!rankedServiceModulePromise) {
-    const request = import('../net/rankedServiceClient.js');
-    rankedServiceModulePromise = request;
-    request.catch(() => {
-      if (rankedServiceModulePromise === request) rankedServiceModulePromise = null;
-    });
-  }
-  return rankedServiceModulePromise;
-}
-
-/** Warm only code implied by an explicit garage mode selection. */
-export function preloadPlayMode(mode) {
-  return mode === 'ranked' ? loadRankedServiceModule() : Promise.resolve(null);
-}
+const PUBLIC_TEAM_SIZE = 5;
+const PUBLIC_REFRESH_MS = 6000;
+const ROOM_ERRORS = {
+  'not-found': 'This room is over. Ask for a new invite.',
+  full: 'This room is full.',
+  removed: 'The host removed you from this room.',
+  moved: 'You opened this room in another tab.',
+  offline: 'The room can’t be reached. Check your connection and try again.',
+};
+const explain = (reason) => ROOM_ERRORS[reason] || 'The room closed.';
+const online = () => globalThis.DevsListened || null;
 
 const CSS = `
 .cot-play{position:fixed;inset:0;z-index:92;display:none;align-items:center;justify-content:center;
@@ -57,7 +42,7 @@ const CSS = `
   color:#95a5b2;font-size:27px;cursor:pointer}.cot-play .eyebrow{font:800 10px ${FONT_COND};letter-spacing:.3em;
   text-transform:uppercase;color:#e69a36}.cot-play h2{margin:7px 0 4px;font-size:32px;letter-spacing:.02em}
 .cot-play .lead{margin:0 0 22px;color:#9dadba;font-size:13px}.cot-play .modes{display:grid;
-  grid-template-columns:repeat(4,1fr);gap:10px}.cot-play .mode{position:relative;min-height:156px;text-align:left;padding:18px;
+  grid-template-columns:repeat(3,1fr);gap:10px}.cot-play .mode{position:relative;min-height:156px;text-align:left;padding:18px;
   color:#eef4f8;background:rgba(20,27,34,.86);border:1px solid rgba(161,180,195,.28);cursor:pointer}
 .cot-play .mode:hover,.cot-play .mode.on{border-color:#e69a36;background:rgba(230,154,54,.1)}
 .cot-play.invite-entry .panel{border-color:rgba(230,154,54,.62);box-shadow:0 30px 100px rgba(0,0,0,.72),0 0 48px rgba(230,154,54,.08)}
@@ -119,9 +104,7 @@ const CSS = `
 .cot-play .menu-select-trigger:focus-visible,.cot-play .menu-select-option:focus-visible,.cot-play .mode:focus-visible,
 .cot-play .close:focus-visible,.cot-play button.action:focus-visible{outline:2px solid #ffb452;outline-offset:2px}
 .cot-play .code-input{font:900 17px ${FONT_COND}!important;letter-spacing:.16em;text-transform:uppercase}
-.cot-play .advanced{border-top:1px solid rgba(160,180,195,.16);padding-top:8px;color:#80929f}
-.cot-play .advanced summary{cursor:pointer;font:800 9px ${FONT_COND};letter-spacing:.14em;text-transform:uppercase}
-.cot-play .advanced label{margin-top:9px}.cot-play label{display:grid;gap:5px;
+.cot-play label{display:grid;gap:5px;
   font:800 9px ${FONT_COND};letter-spacing:.16em;text-transform:uppercase;color:#8fa1ae}
 .cot-play input,.cot-play select{height:40px;padding:0 11px;color:#edf3f7;background:#090d12;
   border:1px solid rgba(161,180,195,.3);font:700 12px ${FONT_STACK};outline:none}.cot-play input:focus,
@@ -191,16 +174,19 @@ const CSS = `
   border-color:rgba(120,215,138,.62);background:rgba(25,67,38,.6)}.cot-play button.action.can-start{
   animation:cot-start-attention 1.35s ease-in-out infinite}
 .cot-play .note{margin-top:10px;color:#758794;font-size:10px;line-height:1.5}
-.cot-play .ranked{display:none;margin-top:18px;padding-top:18px;border-top:1px solid rgba(160,180,195,.2)}
-.cot-play .ranked.show{display:block}.cot-play .ranked-form{display:grid;grid-template-columns:1fr 1.5fr 120px auto auto;
-  gap:8px;align-items:end}.cot-play .ladder{margin-top:14px;display:grid;gap:4px}.cot-play .ladder-row{display:grid;
-  grid-template-columns:34px 1fr 100px 90px;gap:10px;padding:8px 10px;background:rgba(13,18,24,.88);
-  color:#aebdc8;font-size:10px}.cot-play .ladder-row b{color:#edf3f7}.cot-play .rank-profile{margin-top:10px;
-  color:#eeb46b;font:800 10px ${FONT_COND};letter-spacing:.1em;text-transform:uppercase}
-@media(max-width:780px){.cot-play{padding:8px}.cot-play .panel{padding:20px 14px}.cot-play .modes{grid-template-columns:1fr 1fr}
-  .cot-play .mode{min-height:120px}.cot-play .room-actions{grid-template-columns:1fr}.cot-play .identity{display:grid;gap:7px}
+.cot-play .public-battles{display:none;gap:12px}.cot-play.public-mode .public-battles{display:grid}
+.cot-play.public-mode .room-actions{display:none}.cot-play .public-head{display:flex;align-items:center;gap:14px;
+  padding:16px;border:1px solid rgba(161,180,195,.24);background:rgba(12,17,22,.76)}.cot-play .public-head div{display:grid;gap:4px;flex:1}
+.cot-play .public-head b{font-size:17px}.cot-play .public-head span{color:#8799a6;font-size:11px;line-height:1.45}
+.cot-play .battle-list{display:grid;gap:6px}.cot-play .battle-row{display:flex;align-items:center;gap:12px;min-height:58px;
+  padding:7px 12px 7px 8px;background:rgba(13,18,24,.88);border:1px solid rgba(142,160,174,.18)}
+.cot-play .battle-row .copy{display:grid;gap:3px;flex:1;min-width:0}.cot-play .battle-row b{font-size:13px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}.cot-play .battle-row small{color:#8fa1ae;font-size:11px}
+.cot-play .battle-empty{padding:14px 4px;color:#8799a6;font-size:12px}
+.cot-play .kick{margin-left:8px;width:26px;height:26px;border:1px solid rgba(230,113,94,.4);background:none;color:#efaaa0;cursor:pointer}
+@media(max-width:780px){.cot-play{padding:8px}.cot-play .panel{padding:20px 14px}.cot-play .modes{grid-template-columns:1fr}
+  .cot-play .mode{min-height:0}.cot-play .public-head{align-items:stretch;flex-direction:column}.cot-play .room-actions{grid-template-columns:1fr}.cot-play .identity{display:grid;gap:7px}
   .cot-play .identity-note{padding:0}.cot-play .room-action{min-height:124px}
-  .cot-play .ranked-form{grid-template-columns:1fr 1fr}.cot-play .ranked-form label:nth-child(-n+2){grid-column:1/-1}
   .cot-play .player{grid-template-columns:32px minmax(0,1fr) 72px;grid-template-rows:auto auto;min-height:80px;
     padding:7px 9px;column-gap:8px;row-gap:3px}.cot-play .player .host{grid-column:1;grid-row:1}.cot-play .player .name{
     grid-column:2;grid-row:1}.cot-play .player .ready,.cot-play .player .wait{grid-column:3;grid-row:1}.cot-play .player .vehicle{
@@ -224,41 +210,10 @@ function remember(key, value) {
   try { localStorage.setItem(key, value); } catch (_) { /* session-only */ }
 }
 
-function rememberClientRoomUrl(roomCode, mode, hostName = null) {
-  if (typeof location === 'undefined' || typeof history === 'undefined') return;
-  try {
-    const invite = createRoomInviteUrl({ roomCode, mode, hostName, baseUrl: location.href });
-    history.replaceState(history.state, '', invite);
-  } catch (_) { /* URL persistence is a convenience, never a room dependency */ }
-}
-
-function clearClientRoomUrl() {
-  if (typeof location === 'undefined' || typeof history === 'undefined') return;
-  try {
-    const url = new URL(location.href);
-    if (!url.searchParams.has('room')) return;
-    url.searchParams.delete('room');
-    url.searchParams.delete('mode');
-    url.searchParams.delete('host');
-    history.replaceState(history.state, '', url.href);
-  } catch (_) { /* cosmetic */ }
-}
-
 function lobbyTeamLabel(team) {
   if (team === 'alpha') return 'Team Alpha';
   if (team === 'bravo') return 'Team Bravo';
   return 'Spectator';
-}
-
-function playerId() {
-  let id = stored(PLAYER_ID_KEY, '');
-  if (/^[a-zA-Z0-9_-]{8,48}$/.test(id)) return id;
-  const uuid = globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function'
-    ? globalThis.crypto.randomUUID().replace(/-/g, '')
-    : `${Date.now().toString(36)}${Math.floor(Math.random() * 1e9).toString(36)}`;
-  id = `p_${uuid.slice(0, 24)}`;
-  remember(PLAYER_ID_KEY, id);
-  return id;
 }
 
 function bindMenuSelect(control, { beforeOpen = null } = {}) {
@@ -401,38 +356,12 @@ function bindMenuSelect(control, { beforeOpen = null } = {}) {
   return { close, positionList };
 }
 
-function defaultSignalUrl(lan = false) {
-  return resolveSignalUrl({
-    configured: import.meta.env.VITE_SIGNAL_URL,
-    lan,
-    protocol: location.protocol,
-    hostname: location.hostname,
-  });
-}
-
-function defaultRankedUrl() {
-  const configured = import.meta.env.VITE_MATCH_SERVICE_URL;
-  if (configured) return configured;
-  return `${location.protocol}//${location.hostname}:8790`;
-}
-
-async function iceServers(mode) {
-  if (mode === 'lan') return { iceServers: [], relayOnly: false };
-  const endpoint = import.meta.env.VITE_ICE_CONFIG_URL;
-  if (!endpoint) return { iceServers: PUBLIC_STUN_SERVERS, relayOnly: false };
-  const response = await fetch(endpoint, { credentials: 'include', cache: 'no-store' });
-  if (!response.ok) throw new Error('ICE configuration is unavailable');
-  const body = await response.json();
-  if (!body || !Array.isArray(body.iceServers)) throw new Error('ICE configuration is invalid');
-  return { iceServers: body.iceServers, relayOnly: body.relayOnly === true };
-}
-
 export function createPlayMenu({
   maps = [],
   getSelection,
   onSolo,
   onNetworkStart,
-  onRankedStart,
+  onRoomMoved,
   onLobbyChange,
   isVehicleAllowed = () => true,
   isCamoAllowed = () => true,
@@ -445,19 +374,18 @@ export function createPlayMenu({
   root.className = 'cot-play';
   root.innerHTML = `<div class="panel"><button class="close" type="button" aria-label="Close">×</button>
     <div class="eyebrow">Choose operation</div><h2>Play Claude of Tanks</h2>
-    <p class="lead">One vehicle roster. Four direct ways to deploy.</p>
+    <p class="lead">Alone, with friends, or with whoever is around.</p>
     <div class="modes">
       <button class="mode" data-mode="solo" type="button"><span class="mode-icon">${uiIconSVG('battleBots', 24)}</span><i>Immediate</i><b>Solo vs bots</b><span class="mode-desc">Run the same authoritative combat locally against a full bot roster.</span></button>
-      <button class="mode" data-mode="private" type="button"><span class="mode-icon">${uiIconSVG('battlePrivate', 24)}</span><i>Room code</i><b>Private lobby</b><span class="mode-desc">Create or join a direct WebRTC match with team switching.</span></button>
-      <button class="mode" data-mode="lan" type="button"><span class="mode-icon">${uiIconSVG('battleLan', 24)}</span><i>Local network</i><b>LAN lobby</b><span class="mode-desc">Use the same lobby over Wi-Fi with minimal route latency.</span></button>
-      <button class="mode" data-mode="ranked" type="button"><span class="mode-icon">${uiIconSVG('battleRanked', 24)}</span><i>Dedicated</i><b>Ranked</b><span class="mode-desc">Server-authoritative queue and rating. Service endpoint required.</span></button>
+      <button class="mode" data-mode="private" type="button"><span class="mode-icon">${uiIconSVG('battlePrivate', 24)}</span><i>Friends</i><b>Play with friends</b><span class="mode-desc">Up to four of you, on one side or against each other. Bots take the other places.</span></button>
+      <button class="mode" data-mode="public" type="button"><span class="mode-icon">${uiIconSVG('battleLan', 24)}</span><i>Anyone</i><b>Public battle</b><span class="mode-desc">Join a battle that is on, or start one that others can join.</span></button>
     </div>
     <section class="room"><div class="setup">
-      <div class="identity"><label>Callsign<input data-field="name" maxlength="24" autocomplete="nickname"></label>
-        <span class="identity-note">A unique callsign is ready automatically. Edit it only if you want to.</span></div>
+      <div class="identity"><label>Name<input data-field="name" maxlength="24" autocomplete="nickname"></label>
+        <span class="identity-note">What the others see.</span></div>
       <div class="room-actions">
         <div class="room-action"><div class="room-action-head"><i>Host</i><b>Create a room</b>
-          <span>Choose a format, then send the invite link to another player.</span></div>
+          <span>Then invite your friends.</span></div>
           <div class="room-action-fields"><div class="field"><span class="field-label" id="cot-create-size-label">Battle format</span>
             <div class="menu-select" data-field="create-size" data-value="2">
               <button class="menu-select-trigger" data-select-trigger type="button" aria-haspopup="listbox" aria-expanded="false"
@@ -473,16 +401,18 @@ export function createPlayMenu({
             </div></div>
             <button class="action" data-action="create" type="button">Create room</button></div></div>
         <div class="room-action"><div class="room-action-head"><i>Join</i><b>Enter a room code</b>
-          <span>Paste the host's code; team and battlefield controls appear after connecting.</span></div>
-          <div class="room-action-fields"><label>Room code<input class="code-input" data-field="code" maxlength="6"
-            autocomplete="off" spellcheck="false" placeholder="ABC123"></label>
+          <span>Your friend sees it next to Invite friends.</span></div>
+          <div class="room-action-fields"><label>Room code<input class="code-input" data-field="code" maxlength="5"
+            autocomplete="off" spellcheck="false" placeholder="ABCDE"></label>
             <button class="action alt" data-action="join" type="button">Join room</button></div></div>
       </div>
-      <details class="advanced"><summary>Connection settings</summary>
-        <label>Signaling server<input data-field="signal" spellcheck="false"></label></details>
+      <div class="public-battles"><div class="public-head"><div><b>Play now</b>
+          <span>You take a bot’s tank in a battle that is on. If there is none, you start one.</span></div>
+          <button class="action" data-action="play-now" type="button">Play now</button></div>
+        <div class="battle-list"></div></div>
     </div><div class="status" aria-live="polite"></div><div class="lobby">
       <div class="roomhead"><div><div class="roommeta">ROOM CODE</div><div class="code"></div></div>
-        <button class="action alt" data-action="copy" type="button">Copy invite link</button></div>
+        <button class="action alt" data-action="copy" type="button">Invite friends</button></div>
       <div class="battlefield-card"><div class="battlefield-art"><span>Battlefield briefing</span></div>
         <div class="battlefield-copy"><div class="battlefield-id"><i data-map-role>Host selectable</i><b data-map-name>Random battlefield</b>
           <span>Changing the operation resets readiness so every commander sees the final choice.</span></div>
@@ -523,26 +453,15 @@ export function createPlayMenu({
           <button class="action" data-action="start" type="button">Start match</button></div>
       </div><div class="note"></div>
     </div></section>
-    <section class="ranked"><div class="ranked-form">
-      <label>Commander name<input data-ranked="name" maxlength="24" autocomplete="nickname"></label>
-      <label>Match service<input data-ranked="service" spellcheck="false"></label>
-      <label>Format<select data-ranked="size"><option value="1">1 vs 1</option><option value="2">2 vs 2</option><option value="3">3 vs 3</option><option value="5">5 vs 5</option><option value="7">7 vs 7</option></select></label>
-      <button class="action" data-ranked="queue" type="button">Find match</button>
-      <button class="action alt" data-ranked="cancel" type="button" disabled>Cancel</button>
-    </div><div class="rank-profile"></div><div class="ladder"></div></section></div>`;
+    </div>`;
   document.body.appendChild(root);
 
   const panel = root.querySelector('.panel');
   const closeBtn = root.querySelector('.close');
   const room = root.querySelector('.room');
-  const ranked = root.querySelector('.ranked');
   const lobbyEl = root.querySelector('.lobby');
-  const eyebrow = root.querySelector('.eyebrow');
-  const menuTitle = root.querySelector('h2');
-  const menuLead = root.querySelector('.lead');
   const status = root.querySelector('.status');
   const nameInput = root.querySelector('[data-field="name"]');
-  const signalInput = root.querySelector('[data-field="signal"]');
   const codeInput = root.querySelector('[data-field="code"]');
   const createSizeSelect = root.querySelector('[data-field="create-size"]');
   const teamSelect = root.querySelector('[data-control="team"]');
@@ -605,29 +524,13 @@ export function createPlayMenu({
   const createBtn = root.querySelector('[data-action="create"]');
   const joinBtn = root.querySelector('[data-action="join"]');
   const note = root.querySelector('.note');
-  const rankedName = root.querySelector('[data-ranked="name"]');
-  const rankedService = root.querySelector('[data-ranked="service"]');
-  const rankedSize = root.querySelector('[data-ranked="size"]');
-  const rankedQueueBtn = root.querySelector('[data-ranked="queue"]');
-  const rankedCancelBtn = root.querySelector('[data-ranked="cancel"]');
-  const rankedProfile = root.querySelector('.rank-profile');
-  const ladder = root.querySelector('.ladder');
-  const defaultDocumentTitle = document.documentElement.dataset.baseTitle || document.title;
-  const defaultEyebrow = eyebrow.textContent;
-  const defaultMenuTitle = menuTitle.textContent;
-  const defaultMenuLead = menuLead.textContent;
-  const ownPlayerId = playerId();
-  const storedPlayerName = normalizePlayerName(stored(PLAYER_NAME_KEY, ''));
-  nameInput.value = !storedPlayerName || storedPlayerName.toLocaleLowerCase('en-US') === 'commander'
-    ? automaticPlayerName(ownPlayerId)
-    : storedPlayerName;
+  const playNowBtn = root.querySelector('[data-action="play-now"]');
+  const battleList = root.querySelector('.battle-list');
+  const identity = root.querySelector('.identity');
+  nameInput.value = normalizePlayerName(stored(PLAYER_NAME_KEY, ''));
   const storedRoomSize = Number(stored(ROOM_SIZE_KEY, '2'));
   createSizeSelect.value = ['1', '2', '3', '5', '7'].includes(String(storedRoomSize))
     ? String(storedRoomSize) : '2';
-  rankedName.value = nameInput.value;
-  rankedSize.value = createSizeSelect.value;
-  rankedService.value = defaultRankedUrl();
-
   let mode = null;
   let session = null;
   let state = null;
@@ -636,44 +539,9 @@ export function createPlayMenu({
   let handedOff = false;
   let activeRoom = null;
   let connecting = false;
-  let rankedClient = null;
-  let rankedTicket = null;
-  let rankedAbort = null;
-  let invitedHostName = null;
-
-  function hostNameFromRoom(value) {
-    const explicit = normalizePlayerName(value?.hostName);
-    if (explicit) return explicit;
-    const hostId = value?.hostId;
-    const players = Array.isArray(value?.players) ? value.players : value?.peers;
-    const host = Array.isArray(players)
-      ? players.find((player) =>
-        player?.isHost || player?.id === hostId || player?.peerId === hostId)
-      : null;
-    return normalizePlayerName(host?.name || host?.player?.name);
-  }
-
-  function presentInvitation(hostName, roomCode, connected = false) {
-    const resolvedHost = normalizePlayerName(hostName);
-    if (resolvedHost) invitedHostName = resolvedHost;
-    const code = normalizeRoomCode(roomCode);
-    root.classList.add('invite-entry');
-    eyebrow.textContent = mode === 'lan' ? 'LAN invitation' : 'Private invitation';
-    menuTitle.textContent = roomInviteTitle(invitedHostName);
-    menuLead.textContent = connected
-      ? 'You are in room ' + code + '. Choose your vehicle, team, and ready state.'
-      : 'Room ' + code + ' is ready. Connecting you directly to the host.';
-    document.title = menuTitle.textContent + ' — Claude of Tanks';
-  }
-
-  function resetInvitation() {
-    invitedHostName = null;
-    root.classList.remove('invite-entry');
-    eyebrow.textContent = defaultEyebrow;
-    menuTitle.textContent = defaultMenuTitle;
-    menuLead.textContent = defaultMenuLead;
-    if (document.title.startsWith('Join ')) document.title = defaultDocumentTitle;
-  }
+  let devsRoom = null;
+  let stops = [];
+  let refreshTimer = null;
 
   function setStatus(message, error = false) {
     status.textContent = message || '';
@@ -714,116 +582,40 @@ export function createPlayMenu({
 
   function setConnecting(next) {
     connecting = next;
-    const unavailable = !signalInput.value.trim();
+    const unavailable = !online();
     createBtn.disabled = next || unavailable;
-    joinBtn.disabled = next || unavailable || codeInput.value.length !== 6;
+    playNowBtn.disabled = next || unavailable;
+    joinBtn.disabled = next || unavailable || codeInput.value.length !== ROOM_CODE_LENGTH;
+    for (const button of battleList.querySelectorAll('button')) button.disabled = next;
   }
 
-  function closeCurrentSession(reason = 'menu_closed') {
+  /** Forget the lobby that is on the screen. The room itself can go on. */
+  function clearLobby() {
     if (unsubscribeState) unsubscribeState();
     unsubscribeState = null;
-    if (activeRoom) activeRoom.leave(reason);
-    else if (session) session.close(reason);
     session = null;
     activeRoom = null;
     state = null;
     role = null;
+    handedOff = false;
     notifyLobbyChange(null);
-    clearClientRoomUrl();
-    resetInvitation();
     setClosePurpose(false);
     room.classList.remove('connected');
     lobbyEl.classList.remove('show');
     root.classList.remove('lobby-active');
-    if (rankedAbort) rankedAbort.abort();
-    rankedAbort = null;
-    if (rankedTicket && rankedTicket.status === 'queued') {
-      Promise.resolve(rankedTicket.cancel()).catch(() => {});
-    }
-    rankedTicket = null;
-    rankedQueueBtn.disabled = false;
-    rankedCancelBtn.disabled = true;
   }
 
-  function renderLeaderboard(players = []) {
-    ladder.textContent = '';
-    for (const player of players.slice(0, 8)) {
-      const row = document.createElement('div');
-      row.className = 'ladder-row';
-      const place = document.createElement('b');
-      place.textContent = `#${player.place}`;
-      const name = document.createElement('b');
-      name.textContent = player.name;
-      const rank = document.createElement('span');
-      rank.textContent = player.rank;
-      const rating = document.createElement('span');
-      rating.textContent = `${player.rating} ELO`;
-      row.append(place, name, rank, rating);
-      ladder.appendChild(row);
-    }
+  function closeCurrentSession(reason = 'menu_closed') {
+    for (const stop of stops.splice(0)) stop();
+    const leaving = devsRoom;
+    devsRoom = null;
+    if (activeRoom) activeRoom.leave(reason);
+    else if (session) session.close(reason);
+    if (leaving && online()?.room === leaving) leaving.leave();
+    clearLobby();
   }
 
-  async function refreshRanked() {
-    const { createRankedServiceClient } = await loadRankedServiceModule();
-    rankedClient = createRankedServiceClient({ url: rankedService.value.trim() });
-    const identity = rankedClient.identity();
-    if (identity) {
-      try {
-        const profile = await rankedClient.profile(identity.playerId);
-        rankedProfile.textContent = `${profile.rank} · ${profile.rating} ELO · ${profile.matches} matches`;
-      } catch (error) {
-        if (error.status !== 404) throw error;
-        rankedClient.clearIdentity();
-        rankedProfile.textContent = 'New commanders begin at 1000 ELO';
-      }
-    } else rankedProfile.textContent = 'New commanders begin at 1000 ELO';
-    const board = await rankedClient.leaderboard(8);
-    renderLeaderboard(board.players);
-  }
-
-  async function queueRanked() {
-    if (rankedTicket) return;
-    const selection = getSelection();
-    const name = rankedName.value.trim().replace(/\s+/g, ' ').slice(0, 24);
-    if (!name) throw new Error('Enter a commander name');
-    remember(PLAYER_NAME_KEY, name);
-    nameInput.value = name;
-    await refreshRanked();
-    rankedQueueBtn.disabled = true;
-    rankedCancelBtn.disabled = false;
-    rankedAbort = new AbortController();
-    rankedTicket = await rankedClient.join({
-      name,
-      specId: selection.specId,
-      equipment: selection.equipment,
-      camo: selection.camo,
-      teamSize: Number(rankedSize.value),
-    });
-    setStatus(`Searching ${rankedSize.value}v${rankedSize.value} near ${rankedTicket.rating} ELO…`);
-    const state = rankedTicket.status === 'matched' ? rankedTicket : await rankedTicket.wait({
-      signal: rankedAbort.signal,
-      onUpdate: (next) => setStatus(`Searching near ${next.rating} ELO…`),
-    });
-    if (rankedAbort.signal.aborted) return;
-    handedOff = true;
-    try {
-      // Let the battle owner mount its opaque transition synchronously before
-      // this menu disappears. A cold dedicated-client import used to expose
-      // one or more garage frames between these two operations.
-      const handoff = onRankedStart && onRankedStart({
-        serviceUrl: rankedClient.webSocketUrl,
-        state,
-      });
-      hide(false);
-      await Promise.resolve(handoff);
-    } catch (error) {
-      handedOff = false;
-      show();
-      throw error;
-    }
-  }
-
-  function beginNetworkHandoff(next, nextRole = role) {
+  function beginNetworkHandoff(next, nextRole = role, entry = null) {
     if (handedOff) return false;
     handedOff = true;
     let start;
@@ -832,7 +624,7 @@ export function createPlayMenu({
       // Invoke it before any more lobby DOM work and before closing the menu;
       // guest machines otherwise pay that work with the garage underneath.
       start = Promise.resolve(onNetworkStart &&
-        onNetworkStart({ role: nextRole, session, lobbyState: next }));
+        onNetworkStart({ role: nextRole, session, lobbyState: next, entry }));
     } catch (error) {
       handedOff = false;
       setStatus(error.message, true);
@@ -846,15 +638,6 @@ export function createPlayMenu({
 
   function renderLobby(next) {
     state = next;
-    const roomHostName = hostNameFromRoom(next);
-    // A joined browser carries its room in the canonical URL. Reloading after
-    // a finished round therefore re-enters the still-live host room instead
-    // of silently forgetting the session. Hosts keep the clean URL because a
-    // browser-hosted authority cannot survive its own document being killed.
-    if (role === 'client' && next.roomCode) {
-      rememberClientRoomUrl(next.roomCode, next.mode || mode, roomHostName);
-      presentInvitation(roomHostName, next.roomCode, true);
-    }
     // A client learns that the host started through this state callback. Cover
     // immediately; rebuilding the now-obsolete lobby first creates a guest-
     // only window in which a constrained renderer can present the garage.
@@ -885,8 +668,6 @@ export function createPlayMenu({
       teamSelect.value = me.team;
       if (nameInput.value !== me.name) {
         nameInput.value = me.name;
-        rankedName.value = me.name;
-        remember(PLAYER_NAME_KEY, me.name);
       }
       readyBtn.textContent = me.team === 'spectator' ? 'Watching' : me.ready ? 'Not ready' : "I'm ready";
       readyBtn.disabled = me.team === 'spectator' || next.phase !== 'waiting';
@@ -903,8 +684,9 @@ export function createPlayMenu({
     sizeSelect.disabled = role !== 'host' || next.phase !== 'waiting';
     startBtn.style.display = role === 'host' ? '' : 'none';
     const activePlayers = next.players.filter((player) => player.team !== 'spectator');
-    const everyoneReady = activePlayers.length > 0 &&
-      activePlayers.every((player) => player.ready && player.specId);
+    // In a public battle nobody waits for strangers who walked away.
+    const everyoneReady = activePlayers.length > 0 && activePlayers.every((player) =>
+      player.specId && (player.ready || (next.mode === 'public' && !player.isHost)));
     const canStart = role === 'host' && next.phase === 'waiting' && everyoneReady;
     startBtn.disabled = !canStart;
     startBtn.classList.toggle('can-start', canStart);
@@ -954,82 +736,200 @@ export function createPlayMenu({
       ready.className = player.ready || player.team === 'spectator' ? 'ready' : 'wait';
       ready.textContent = player.team === 'spectator' ? 'WATCHING' : player.ready ? 'READY' : 'NOT READY';
       row.append(host, playerName, vehicle, team, ready);
+      if (role === 'host' && !isMe && devsRoom) {
+        const kick = document.createElement('button');
+        kick.type = 'button';
+        kick.className = 'kick';
+        kick.textContent = '×';
+        kick.title = `Remove ${player.name}`;
+        kick.setAttribute('aria-label', kick.title);
+        kick.addEventListener('click', () => devsRoom?.kick(player.id));
+        ready.appendChild(kick);
+      }
       playersEl.appendChild(row);
     }
-    const fillNote = ` Bots fill empty slots to ${next.teamSize || 1} per team.`;
-    note.textContent = (mode === 'lan'
-      ? 'LAN gameplay stays on direct Wi-Fi WebRTC paths; signaling only introduces the peers.'
-      : 'Gameplay travels directly between peers; signaling only exchanges connection metadata.') + fillNote;
+    const everyone = next.mode === 'public'
+      ? 'Anyone can join this battle. '
+      : '';
+    note.textContent = `${everyone}Bots fill the empty places, up to ${next.teamSize || 1} on each side.`;
   }
 
-  async function connectRoom(kind) {
-    if (connecting || session) return;
+  /** Open the lobby if we host the room, or go to the one of whoever does. */
+  function startSession({ teamSize = null, playNow = false } = {}) {
+    const wasPlaying = !!activeRoom || handedOff;
+    const previous = session;
+    const before = state;
+    if (previous) previous.detach();
+    clearLobby();
+    if (wasPlaying && onRoomMoved) onRoomMoved();
     const selection = getSelection();
-    const name = normalizePlayerName(nameInput.value) || automaticPlayerName(ownPlayerId);
-    if (!name) throw new Error('Enter a player name');
-    nameInput.value = name;
-    remember(PLAYER_NAME_KEY, name);
-    const signalUrl = signalInput.value.trim();
-    if (!signalUrl) {
-      throw new Error(mode === 'lan'
-        ? 'Automatic LAN signaling is unavailable. Open connection settings to enter a fallback address.'
-        : 'Private lobby signaling is unavailable on this deployment.');
+    mode = devsRoom.shared?.public ? 'public' : 'private';
+    root.classList.toggle('public-mode', mode === 'public');
+    if (devsRoom.isHost) {
+      const own = session = new PrivateRoomHostSession({
+        room: devsRoom,
+        mode,
+        hostSpecId: selection.specId,
+        hostEquipment: selection.equipment,
+        hostCamo: selection.camo,
+        mapId: before?.mapId || selection.mapId,
+        teamSize: before?.teamSize || teamSize || Number(createSizeSelect.value),
+        isVehicleAllowed,
+        isCamoAllowed,
+        isMapAllowed: (mapId) => maps.some((map) => map.id === mapId),
+        onStart: (lobbyState) => { if (session === own) beginNetworkHandoff(lobbyState, 'host'); },
+        onError: (error) => setStatus(error.message, true),
+      });
+      role = 'host';
+      unsubscribeState = own.runtime.onState(renderLobby);
+      renderLobby(serializeLobby(own.lobby));
+      if (before) setStatus('The host left, so you host this room now.');
+      else if (playNow) {
+        command({ type: 'set_ready', ready: true });
+        startMatch();
+      }
+      return Promise.resolve();
     }
-    const signaling = new RoomSignalingClient({ url: signalUrl });
-    const player = { id: ownPlayerId, name };
+    const own = session = new PrivateRoomClientSession({
+      room: devsRoom,
+      mode,
+      selection,
+      onWait: () => setStatus('This battle is almost over. You play in the next one.'),
+      onEnter: (entry) => { if (session === own) beginNetworkHandoff(entry.lobby, 'client', entry); },
+    });
+    role = 'client';
+    unsubscribeState = own.onState((next) => { if (session === own) renderLobby(next); });
+    return own.ready.catch((error) => {
+      // Someone else can have become the host meanwhile. Then there is a newer session.
+      if (session === own) throw error;
+    });
+  }
+
+  /** Play in this room. The site opens one too, when someone invites a friend there. */
+  function useRoom(next, options = {}) {
+    if (devsRoom && devsRoom !== next) closeCurrentSession('new_room');
+    devsRoom = next;
+    if (options.isPublic && next.isHost) next.share({ public: true });
+    const again = () => startSession().catch((error) => setStatus(error.message, true));
+    stops = [
+      next.on('host', again),
+      onLobbyOpened(next, again),
+      next.on('end', (reason) => {
+        if (devsRoom !== next) return;
+        const wasPlaying = !!activeRoom || handedOff;
+        for (const stop of stops.splice(0)) stop();
+        devsRoom = null;
+        session?.detach(reason);
+        clearLobby();
+        if (wasPlaying && onRoomMoved) onRoomMoved();
+        if (reason !== 'left') setStatus(explain(reason), true);
+      }),
+    ];
+    return startSession(options);
+  }
+
+  async function connectRoom(kind, code = null) {
+    if (connecting || session) return;
+    const site = online();
+    if (!site) throw new Error('Playing together isn’t available right now.');
+    const name = normalizePlayerName(nameInput.value);
+    if (name && !site.name) remember(PLAYER_NAME_KEY, name);
+    const options = { maxPlayers: MAX_ROOM_PLAYERS, ...(name && !site.name ? { name } : {}) };
     setConnecting(true);
     try {
-      const ice = await iceServers(mode);
-      if (kind === 'create') {
-        const teamSize = Number(createSizeSelect.value);
-        remember(ROOM_SIZE_KEY, String(teamSize));
-        const roomInfo = await signaling.createRoom({ player, mode, maxPlayers: 14 });
-        session = new PrivateRoomHostSession({
-          signaling,
-          roomInfo,
-          hostName: name,
-          hostSpecId: selection.specId,
-          hostEquipment: selection.equipment,
-          hostCamo: selection.camo,
-          mapId: selection.mapId,
-          teamSize,
-          iceServers: ice.iceServers,
-          relayOnly: ice.relayOnly,
-          isVehicleAllowed,
-          isCamoAllowed,
-          isMapAllowed: (mapId) => maps.some((map) => map.id === mapId),
-          onStart: (lobbyState) => {
-            beginNetworkHandoff(lobbyState, 'host');
-          },
-          onError: (error) => setStatus(error.message, true),
-        });
-        role = 'host';
-        unsubscribeState = session.runtime.onState(renderLobby);
-        renderLobby(serializeLobby(session.lobby));
+      if (kind === 'join') {
+        await useRoom(await site.join({ ...options, code, create: false }));
       } else {
-        const roomInfo = await signaling.joinRoom({ roomCode: codeInput.value, player });
-        presentInvitation(hostNameFromRoom(roomInfo), roomInfo.roomCode, false);
-        session = new PrivateRoomClientSession({
-          signaling,
-          roomInfo,
-          iceServers: ice.iceServers,
-          relayOnly: ice.relayOnly,
-          onError: (error) => setStatus(error.message, true),
-        });
-        role = 'client';
-        const runtime = await session.ready;
-        unsubscribeState = runtime.onState(renderLobby);
-        await session.submit({ type: 'select_vehicle', specId: selection.specId });
-        await session.submit({ type: 'select_equipment', equipment: selection.equipment });
-        await session.submit({ type: 'select_camo', camo: selection.camo });
+        if (kind === 'create') remember(ROOM_SIZE_KEY, createSizeSelect.value);
+        await useRoom(await site.join(options), kind === 'public'
+          ? { isPublic: true, teamSize: PUBLIC_TEAM_SIZE, playNow: true } : {});
       }
     } catch (error) {
       closeCurrentSession('connection_failed');
-      signaling.close('connection_failed');
-      throw error;
+      throw error.reason ? new Error(explain(error.reason)) : error;
     } finally {
       setConnecting(false);
     }
+  }
+
+  /** Battles with a free place. What they say about themselves comes from other players. */
+  async function openBattles() {
+    const rooms = await online().publicRooms();
+    return rooms.filter((entry) => entry.players < Math.min(entry.maxPlayers, MAX_ROOM_PLAYERS))
+      .sort((a, b) => b.players - a.players);
+  }
+
+  function renderBattles(rooms) {
+    battleList.textContent = '';
+    if (!rooms.length) {
+      const empty = document.createElement('div');
+      empty.className = 'battle-empty';
+      empty.textContent = 'Nobody has a battle open right now. Start one, and others can join it.';
+      battleList.appendChild(empty);
+      return;
+    }
+    for (const entry of rooms.slice(0, 20)) {
+      const map = mapById.get(String(entry.about?.map)) || mapById.get('random');
+      const size = Number(entry.about?.size);
+      const row = document.createElement('div');
+      row.className = 'battle-row';
+      const thumb = document.createElement('span');
+      thumb.className = `menu-select-thumb${map?.thumb ? '' : ' is-random'}`;
+      if (map?.thumb) thumb.style.backgroundImage = `url("${map.thumb.replace(/"/g, '%22')}")`;
+      const copy = document.createElement('span');
+      copy.className = 'copy';
+      const title = document.createElement('b');
+      title.textContent = `${entry.host}’s battle`;
+      const detail = document.createElement('small');
+      detail.textContent = [
+        map?.name,
+        Number.isInteger(size) && size > 0 && size < 8 ? `${size} vs ${size}` : null,
+        `${entry.players} of ${entry.maxPlayers} players`,
+        entry.about?.playing ? 'Playing now' : 'Starts soon',
+      ].filter(Boolean).join(' · ');
+      copy.append(title, detail);
+      const join = document.createElement('button');
+      join.type = 'button';
+      join.className = 'action alt';
+      join.textContent = 'Join';
+      join.disabled = connecting;
+      join.addEventListener('click', () => connect('Joining…', () => connectRoom('join', entry.code)));
+      row.append(thumb, copy, join);
+      battleList.appendChild(row);
+    }
+  }
+
+  function refreshBattles() {
+    clearTimeout(refreshTimer);
+    if (mode !== 'public' || !online() || !root.classList.contains('show')) return;
+    openBattles().then((rooms) => { if (!connecting && !session) renderBattles(rooms); }, () => {})
+      .finally(() => {
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(refreshBattles, PUBLIC_REFRESH_MS);
+      });
+  }
+
+  async function playNow() {
+    const rooms = await openBattles().catch(() => []);
+    for (const entry of rooms.slice(0, 3)) {
+      // It can have filled up or ended a moment ago.
+      try { await connectRoom('join', entry.code); return; } catch (_) { /* the next one */ }
+    }
+    await connectRoom('public');
+  }
+
+  async function connect(message, run) {
+    setStatus(message);
+    try {
+      await run();
+      if (status.textContent === message) setStatus('');
+    } catch (error) { setStatus(error.message, true); }
+  }
+
+  function startMatch() {
+    const words = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(words);
+    command({ type: 'start', matchSeed: words[0] });
   }
 
   function selectMode(nextMode) {
@@ -1040,71 +940,27 @@ export function createPlayMenu({
     closeCurrentSession('mode_changed');
     mode = nextMode;
     for (const item of root.querySelectorAll('.mode')) item.classList.toggle('on', item === button);
-    if (nextMode === 'ranked') {
-      room.classList.remove('show');
-      ranked.classList.add('show');
-      setStatus('Server-authoritative matchmaking. Your rating is owned by the match service.');
-      refreshRanked().catch((error) => setStatus(error.message, true));
-      return;
-    }
-    ranked.classList.remove('show');
     room.classList.add('show');
-    signalInput.value = defaultSignalUrl(mode === 'lan');
+    root.classList.toggle('public-mode', mode === 'public');
+    identity.style.display = online()?.name ? 'none' : '';
     setConnecting(false);
-    if (!signalInput.value) {
-      setStatus(mode === 'lan'
-        ? 'Automatic LAN signaling is unavailable. Open connection settings to enter a fallback address.'
-        : 'Private lobby signaling is unavailable on this deployment.', true);
-    } else {
-      setStatus(mode === 'lan'
-        ? 'LAN is ready. Create a room and share its invite link; gameplay stays on your Wi-Fi.'
-        : 'Create a code or join an existing room.');
-    }
+    if (online()) setStatus('');
+    else setStatus('Playing together isn’t available right now.', true);
+    refreshBattles();
   }
   root.querySelectorAll('.mode').forEach((button) => button.addEventListener('click', () => {
     selectMode(button.dataset.mode);
   }));
-  createBtn.addEventListener('click', async () => {
-    setStatus('Creating room…');
-    try { await connectRoom('create'); setStatus('Room ready. Copy the invite link.'); }
-    catch (error) { setStatus(error.message, true); }
-  });
-  joinBtn.addEventListener('click', async () => {
-    setStatus('Joining room…');
-    try { await connectRoom('join'); setStatus('Connected. Choose a team and ready up.'); }
-    catch (error) { setStatus(error.message, true); }
-  });
-  rankedQueueBtn.addEventListener('click', async () => {
-    setStatus('Joining ranked queue…');
-    try { await queueRanked(); }
-    catch (error) {
-      if (error.name !== 'AbortError') setStatus(error.message, true);
-      rankedTicket = null;
-      rankedQueueBtn.disabled = false;
-      rankedCancelBtn.disabled = true;
-    }
-  });
-  rankedCancelBtn.addEventListener('click', async () => {
-    if (rankedAbort) rankedAbort.abort();
-    try { if (rankedTicket) await rankedTicket.cancel(); } catch (_) { /* queue may have matched */ }
-    rankedTicket = null;
-    rankedQueueBtn.disabled = false;
-    rankedCancelBtn.disabled = true;
-    setStatus('Ranked search cancelled.');
-  });
+  createBtn.addEventListener('click', () => connect('Opening a room…', () => connectRoom('create')));
+  joinBtn.addEventListener('click', () => connect('Joining…', () => connectRoom('join', codeInput.value)));
+  playNowBtn.addEventListener('click', () => connect('Looking for a battle…', playNow));
   root.querySelector('[data-action="copy"]').addEventListener('click', async () => {
-    if (!state) return;
-    const inviteUrl = createRoomInviteUrl({
-      roomCode: state.roomCode,
-      mode,
-      hostName: hostNameFromRoom(state),
-      baseUrl: location.href,
-    });
+    if (!devsRoom || online()?.invite()) return;
     try {
-      await navigator.clipboard.writeText(inviteUrl);
-      setStatus('Invite link copied. Send it to another player.');
+      await navigator.clipboard.writeText(devsRoom.link);
+      setStatus('Link copied. Send it to your friends.');
     } catch (_) {
-      setStatus(`Invite link: ${inviteUrl}`);
+      setStatus(`Send your friends this link: ${devsRoom.link}`);
     }
   });
   teamSelect.addEventListener('change', () => command({ type: 'set_team', team: teamSelect.value }));
@@ -1122,21 +978,16 @@ export function createPlayMenu({
     closeCurrentSession('left_room');
     hide(false);
   });
-  startBtn.addEventListener('click', () => {
-    const words = new Uint32Array(1);
-    if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(words);
-    else words[0] = (Date.now() ^ Math.floor(performance.now() * 1000)) >>> 0;
-    command({ type: 'start', matchSeed: words[0] });
-  });
+  startBtn.addEventListener('click', startMatch);
   codeInput.addEventListener('input', () => {
-    codeInput.value = normalizeRoomCode(codeInput.value).slice(0, 6);
+    codeInput.value = normalizeRoomCode(codeInput.value);
     setConnecting(connecting);
   });
   codeInput.addEventListener('paste', (event) => {
     const pasted = event.clipboardData?.getData('text');
     if (pasted == null) return;
     event.preventDefault();
-    codeInput.value = normalizeRoomCode(pasted).slice(0, 6);
+    codeInput.value = normalizeRoomCode(pasted);
     setConnecting(connecting);
   });
   codeInput.addEventListener('keydown', (event) => {
@@ -1146,9 +997,7 @@ export function createPlayMenu({
   });
   createSizeSelect.addEventListener('change', () => {
     remember(ROOM_SIZE_KEY, createSizeSelect.value);
-    rankedSize.value = createSizeSelect.value;
   });
-  signalInput.addEventListener('input', () => setConnecting(connecting));
   root.querySelector('.close').addEventListener('click', () => hide());
   root.addEventListener('pointerdown', (event) => {
     if (!event.target.closest('.menu-select')) closeMenuSelects();
@@ -1158,25 +1007,15 @@ export function createPlayMenu({
   window.addEventListener('resize', closeMenusOnResize, { passive: true });
   root.addEventListener('click', (event) => { if (event.target === root) hide(); });
 
-  function show(initialMode = null, invite = null) {
+  function show(initialMode = null) {
     if (showCurrentRoom()) return;
     root.classList.add('show');
     if (initialMode) selectMode(initialMode);
-    const inviteCode = normalizeRoomCode(invite && invite.roomCode);
-    if (inviteCode.length !== 6 || !invite?.autoJoin || session || connecting) return;
-    codeInput.value = inviteCode;
-    presentInvitation(invite.hostName, inviteCode, false);
-    setConnecting(false);
-    setStatus(invitedHostName
-      ? 'Joining ' + invitedHostName + '’s game…'
-      : 'Joining invited game…');
-    connectRoom('join')
-      .then(() => setStatus('Connected. Choose a team and ready up.'))
-      .catch((error) => setStatus(error.message, true));
   }
   function hide(closeSession = true) {
     closeMenuSelects();
     root.classList.remove('show');
+    clearTimeout(refreshTimer);
     const parkedInGarage = !!(session && state?.phase === 'waiting');
     if (closeSession && !handedOff && !activeRoom && !parkedInGarage) {
       closeCurrentSession('menu_closed');
@@ -1207,20 +1046,20 @@ export function createPlayMenu({
     return true;
   }
   function detachActiveRoom() {
-    activeRoom = null;
-    session = null;
-    state = null;
-    role = null;
-    handedOff = false;
-    room.classList.remove('connected');
-    lobbyEl.classList.remove('show');
-    root.classList.remove('lobby-active');
-    setClosePurpose(false);
+    // A new lobby can have opened in the same room already.
+    if (activeRoom || session?.closed) clearLobby();
   }
+  /** The page that says what is happening while a room opens. */
+  function showRoomSetup() {
+    root.classList.add('show');
+    room.classList.add('show');
+    if (!devsRoom) selectMode('private');
+    else setStatus('Joining…');
+  }
+  function setRoomError(reason) { setStatus(explain(reason), true); }
   function showCurrentRoom() {
     const next = activeRoom?.state || state;
     if (!next || (!activeRoom && !session)) return false;
-    ranked.classList.remove('show');
     room.classList.add('show');
     root.classList.add('show');
     renderLobby(next);
@@ -1244,7 +1083,7 @@ export function createPlayMenu({
   }
   const showActiveRoom = showCurrentRoom;
   return {
-    root, show, hide, dispose,
+    root, show, hide, dispose, useRoom, showRoomSetup, setRoomError, setStatus,
     attachActiveRoom, updateActiveRoom, detachActiveRoom,
     showActiveRoom, showCurrentRoom, syncGarageSelection,
   };

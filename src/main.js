@@ -123,13 +123,6 @@ const GARAGE_POS = new THREE.Vector3(-1500, 0, -1500);
 const MAX_SIM_STEPS = 4;
 const DEFAULT_SPEC_ID = 'm1a1';
 const LAST_SPEC_KEY = 'cot.lastTank.v1';
-// Keep invite parsing off the normal garage boot graph. Only an actual room
-// link loads the tiny URL adapter; the play menu already owns it lazily.
-const pendingRoomInvitePromise = new URLSearchParams(globalThis.location?.search || '').has('room')
-  ? import('./net/roomInvite.js').then(({ parseRoomInvite }) =>
-    parseRoomInvite(globalThis.location?.href))
-  : null;
-
 function loadLastSpecId() {
   try {
     const id = localStorage.getItem(LAST_SPEC_KEY);
@@ -1470,10 +1463,17 @@ function loadPlayMenuModule() {
   }
   return playMenuModulePromise;
 }
-function preloadPlayMode(mode) {
-  loadPlayMenuModule()
-    .then((module) => module.preloadPlayMode(mode))
-    .catch(() => { /* battle click remains the retry/fallback path */ });
+function preloadPlayMode() {
+  loadPlayMenuModule().catch(() => { /* battle click remains the retry/fallback path */ });
+}
+/** The site's own invite sheet, or a link from a friend, opened a room. */
+async function openRoom(room) {
+  await entryReady;
+  const menu = await getPlayMenu();
+  // They can't be in two battles at once.
+  if (game.phase === 'battle') enterGarage({ preserveRoom: false });
+  menu.useRoom(room).catch((error) => menu.setStatus(error.message, true));
+  menu.showCurrentRoom() || menu.showRoomSetup();
 }
 async function openPlayMenu(request) {
   if (activeNetworkRoom && networkMatch && !networkMatch.client?.closed) {
@@ -1497,6 +1497,10 @@ async function openPlayMenu(request) {
     return;
   }
   pendingSoloStart = typeof request?.startSolo === 'function' ? request.startSolo : null;
+  const menu = await getPlayMenu();
+  menu.show(request?.mode);
+}
+function getPlayMenu() {
   if (!playMenuPromise) {
     const pending = loadPlayMenuModule().then(({ createPlayMenu }) => createPlayMenu({
       maps: garageMaps,
@@ -1525,7 +1529,7 @@ async function openPlayMenu(request) {
         });
       },
       onNetworkStart: beginNetworkBattle,
-      onRankedStart: beginRankedBattle,
+      onRoomMoved: forgetNetworkRoom,
       onLobbyChange: handleLobbyRoomChange,
     }));
     playMenuPromise = pending;
@@ -1533,8 +1537,7 @@ async function openPlayMenu(request) {
       if (playMenuPromise === pending) playMenuPromise = null;
     });
   }
-  const menu = await playMenuPromise;
-  menu.show(request?.mode, request?.invite);
+  return playMenuPromise;
 }
 
 const garage = await bootStage('ui', () => createGarage({
@@ -2682,7 +2685,8 @@ function resolveFxSubject(id) {
 }
 
 function roomChatVisible() {
-  return !!(networkMatch && activeNetworkRoom && game.phase === 'battle');
+  return !!(networkMatch && activeNetworkRoom && game.phase === 'battle' &&
+    activeNetworkRoom.mode !== 'public');
 }
 
 function syncRoomChatVisibility() {
@@ -2819,6 +2823,12 @@ function attachNetworkRoom(initialState) {
 }
 
 function clearActiveNetworkRoom() {
+  if (playMenuPromise) playMenuPromise.then((menu) => menu.detachActiveRoom());
+  forgetNetworkRoom();
+}
+
+/** The host left, so this match is over. The room goes on with a new lobby. */
+function forgetNetworkRoom() {
   if (unsubscribeNetworkRoom) unsubscribeNetworkRoom();
   if (unsubscribeNetworkRoomChat) unsubscribeNetworkRoomChat();
   unsubscribeNetworkRoom = null;
@@ -2831,13 +2841,37 @@ function clearActiveNetworkRoom() {
     networkRoomChat.setActive(false);
     networkRoomChat.clear();
   }
-  garage.setRoomStatus(null);
-  if (playMenuPromise) playMenuPromise.then((menu) => menu.detachActiveRoom());
+  // The next lobby of the same room can be open already.
+  garage.setRoomStatus(pendingLobbyRoom
+    ? garageRoomStatus(pendingLobbyRoom.state, pendingLobbyRoom.playerId) : null);
   networkRoomMenuAttached = false;
   bus.emit('network:roomState', null);
 }
 
 bus.on('phase:change', syncRoomChatVisibility);
+
+// Browsers stop drawing a hidden page, and slow its timers down, but not those
+// of a worker. The others can play on while the host looks at another tab.
+let hiddenPump = null;
+function syncHiddenPump() {
+  const needed = document.hidden && networkMatch?.role === 'host';
+  if (!needed) { hiddenPump?.terminate(); hiddenPump = null; return; }
+  if (hiddenPump) return;
+  try {
+    const url = URL.createObjectURL(new Blob(
+      ['setInterval(()=>postMessage(0),16)'], { type: 'text/javascript' }));
+    hiddenPump = new Worker(url);
+    URL.revokeObjectURL(url);
+  } catch (_) { return; }
+  let last = performance.now();
+  hiddenPump.onmessage = () => {
+    const now = performance.now();
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    pumpNetworkMatch(dt, now);
+  };
+}
+document.addEventListener('visibilitychange', syncHiddenPump);
 
 function networkInputFrame() {
   const player = game.player;
@@ -2931,6 +2965,7 @@ function closeNetworkMatch(reason = 'network_match_closed') {
   if (networkMatch) networkMatch.close(reason);
   disposeNetworkPresentation();
   networkMatch = null;
+  syncHiddenPump();
   clearActiveNetworkRoom();
 }
 
@@ -2989,7 +3024,7 @@ function resetNetworkBattleState() {
   game.preBattleS = Infinity;
 }
 
-/** Shared renderer/presentation path for private, LAN, and dedicated matches. */
+/** The way into every battle with other players. */
 async function presentNetworkBattle({
   viewerId,
   own,
@@ -2997,6 +3032,7 @@ async function presentNetworkBattle({
   matchPlayers,
   modeLabel,
   connectMatch,
+  entered = false,
   transitionShown = false,
 } = {}) {
   const loadStartedAt = performance.now();
@@ -3052,6 +3088,7 @@ async function presentNetworkBattle({
   });
   markLoadStage('world');
   networkMatch = await connectMatch();
+  syncHiddenPump();
   markLoadStage('connect');
   const cfg = getMapConfig(mapId);
   battleLoad.show({
@@ -3086,8 +3123,9 @@ async function presentNetworkBattle({
     (snapshot) => spectator
       ? snapshot.entities.length > 0
       : snapshot.entities.some((entity) => entity.id === viewerId),
-    12000,
-    'Timed out waiting for the first authoritative snapshot.',
+    // A host on a slow phone answers only between the steps of its own loading.
+    90000,
+    'The host didn’t answer in time.',
   );
   markLoadStage('initialSnapshot');
   networkBridge.apply(initial, 1 / 60);
@@ -3123,8 +3161,8 @@ async function presentNetworkBattle({
   try {
     await waitForNetworkSnapshot(
       (snapshot) => snapshot.meta?.phase === 'countdown' || snapshot.meta?.phase === 'playing',
-      20000,
-      'Another player did not finish loading in time.',
+      90000,
+      'The others didn’t finish loading in time.',
     );
   } finally {
     clearInterval(readyRetryTimer);
@@ -3188,6 +3226,7 @@ async function presentNetworkBattle({
   // the loading veil was gone. Keep every battle entry path phase-consistent.
   audio.resume();
   audio.ambientOn(true);
+  if (entered) networkMatch?.client?.skipEvents();
   battleLoad.progress(1, 'Ready');
   // As in solo entry, perform the fresh-baseline resize while still covered.
   post.setAdaptiveSuspended(false);
@@ -3198,7 +3237,7 @@ async function presentNetworkBattle({
 
 /**
  * Keep bot play on the original in-page simulation path. Multiplayer's
- * authority, snapshot bridge, prediction, WebRTC, and signaling modules are
+ * authority, snapshot bridge, prediction, and room modules are
  * intentionally absent here: loading them for a local battle duplicated work
  * without adding any useful authority boundary.
  */
@@ -3207,24 +3246,29 @@ async function beginSoloBattle({ specId, mapId, randomRoster = true } = {}) {
   return beginBattleEntry(selected, mapId || garage.getSelectedMap(), { randomRoster });
 }
 
-/** Load the rendered battlefield, then join browser-hosted private/LAN authority. */
-async function beginNetworkBattle({ role, session, lobbyState } = {}) {
+/** Load the rendered battlefield, then join the player who hosts it. */
+async function beginNetworkBattle({ role, session, lobbyState, entry = null } = {}) {
+  // The last host left, and we were still looking at how that battle ended.
+  if (networkMatch?.client?.closed) {
+    disposeNetworkPresentation();
+    networkMatch = null;
+  }
   if (battleEntryPending || networkMatch) return false;
   battleEntryPending = true;
   let entered = false;
   if (typeof window !== 'undefined') window.__NETWORK_ENTRY_FAILURE = null;
-  const viewerId = String(session?.roomInfo?.peerId || '');
-  const own = lobbyState?.players?.find((player) => player.id === viewerId);
+  const playerId = String(session?.roomInfo?.peerId || '');
+  const viewerId = entry?.entityId || playerId;
+  const own = (entry?.players || lobbyState?.players)?.find((player) => player.id === viewerId);
   try {
     if (!viewerId || !own) throw new Error('The lobby identity is unavailable.');
     resetNetworkBattleState();
     // Cover the page before the first cold import can yield. The play menu
     // hands off from the garage synchronously; previously its hide exposed a
     // garage frame (or several on a slow machine) while this module loaded.
-    const modeLabel = lobbyState.mode === 'lan'
-      ? 'LAN Battle · Direct Wi-Fi' : 'Private Battle · Room Code';
+    const modeLabel = lobbyState.mode === 'public' ? 'Public battle' : 'Battle with friends';
     const displayTeam = own.team === 'spectator' ? 'alpha' : own.team;
-    const pendingMapId = lobbyState.mapId === 'random' ? null : lobbyState.mapId;
+    const pendingMapId = entry?.mapId || (lobbyState.mapId === 'random' ? null : lobbyState.mapId);
     const pendingCfg = pendingMapId ? getMapConfig(pendingMapId) : null;
     bus.emit('ui:battleStart', {
       playerId: viewerId,
@@ -3247,20 +3291,22 @@ async function beginNetworkBattle({ role, session, lobbyState } = {}) {
       buildPrivateMatchPlayers,
       resolvePrivateMatchMap,
     } = await import('./net/privateMatchHandoff.js');
-    const mapId = resolvePrivateMatchMap(lobbyState);
-    const matchPlayers = buildPrivateMatchPlayers(lobbyState);
+    const mapId = entry?.mapId || resolvePrivateMatchMap(lobbyState);
+    const matchPlayers = entry?.players || buildPrivateMatchPlayers(lobbyState);
     await presentNetworkBattle({
       viewerId,
       own,
       mapId,
       matchPlayers,
       modeLabel,
+      entered: !!entry,
       transitionShown: true,
       connectMatch: () => role === 'host'
         ? beginPrivateHostMatch({ session, lobbyState, worldCollision: world })
-        : beginPrivateClientMatch({ session, playerId: viewerId, lobbyState }),
+        : beginPrivateClientMatch({ session, playerId, lobbyState, entry }),
     });
-    attachNetworkRoom(lobbyState);
+    // The host can have left while this was loading.
+    if (networkMatch && !session.closed) attachNetworkRoom(networkMatch.client.roomState || lobbyState);
     entered = true;
   } catch (error) {
     if (typeof window !== 'undefined') {
@@ -3289,7 +3335,7 @@ async function beginNetworkBattle({ role, session, lobbyState } = {}) {
   return entered;
 }
 
-/** Load another authority round over the room's existing WebRTC channels. */
+/** Load another authority round in the same room. */
 async function beginNetworkRematch(lobbyState) {
   const round = Number(lobbyState?.round) || 0;
   if (!networkMatch || networkMatch.client?.closed || battleEntryPending ||
@@ -3304,8 +3350,7 @@ async function beginNetworkRematch(lobbyState) {
   try {
     if (!own) throw new Error('Your player is no longer in this room.');
     const displayTeam = own.team === 'spectator' ? 'alpha' : own.team;
-    const modeLabel = lobbyState.mode === 'lan'
-      ? `LAN Battle · Round ${round}` : `Private Battle · Round ${round}`;
+    const modeLabel = `${lobbyState.mode === 'public' ? 'Public battle' : 'Battle with friends'} · Round ${round}`;
     const pendingMapId = lobbyState.mapId === 'random' ? null : lobbyState.mapId;
     const pendingCfg = pendingMapId ? getMapConfig(pendingMapId) : null;
     bus.emit('ui:battleStart', { playerId: viewerId, specId: own.specId, mapId: lobbyState.mapId });
@@ -3349,57 +3394,6 @@ async function beginNetworkRematch(lobbyState) {
   } finally {
     battleEntryPending = false;
     networkRematchPending = false;
-  }
-}
-
-/** Join a server-authoritative rated match issued by the ranked queue. */
-async function beginRankedBattle({ serviceUrl, state } = {}) {
-  if (battleEntryPending || networkMatch) return;
-  battleEntryPending = true;
-  const ticket = state?.match;
-  const viewerId = String(ticket?.playerId || '');
-  const own = ticket?.roster?.find((player) => player.id === viewerId);
-  try {
-    if (!ticket || !viewerId || !own) throw new Error('Ranked match ticket is incomplete.');
-    resetNetworkBattleState();
-    const modeLabel = `Ranked · ${own.rating || 1000} rating`;
-    const displayTeam = own.team === 'spectator' ? 'alpha' : own.team;
-    bus.emit('ui:battleStart', {
-      playerId: viewerId,
-      specId: own.specId,
-      mapId: ticket.mapId,
-    });
-    battleLoad.show({
-      mapName: 'Ranked operation',
-      thumb: '',
-      biome: ticket.mapId,
-      mode: modeLabel,
-      allies: lobbyRosterRows({ players: ticket.roster }, displayTeam, viewerId),
-      enemies: lobbyRosterRows({ players: ticket.roster },
-        displayTeam === 'alpha' ? 'bravo' : 'alpha', viewerId),
-    });
-    battleLoad.progress(0.01, 'Opening dedicated channel');
-    const { beginDedicatedClientMatch } = await import('./net/dedicatedClient.js');
-    await presentNetworkBattle({
-      viewerId,
-      own,
-      mapId: ticket.mapId,
-      matchPlayers: ticket.roster,
-      modeLabel,
-      transitionShown: true,
-      connectMatch: () => beginDedicatedClientMatch({
-        url: serviceUrl,
-        ticket,
-        onStatus: (status) => networkStatus?.set(status),
-      }),
-    });
-  } catch (error) {
-    console.error('[ranked] entry failed', error);
-    closeNetworkMatch('entry_failed');
-    await battleLoad.hide();
-    enterGarage();
-  } finally {
-    battleEntryPending = false;
   }
 }
 
@@ -6980,17 +6974,16 @@ relaxShaderChecks(renderer);
 // ?nosplash / webdriver). Deliberately not awaited: __GAME_READY means
 // "fully initialised" and must not depend on a keypress.
 const entryReady = boot.ready();
-if (pendingRoomInvitePromise) {
-  Promise.all([entryReady, pendingRoomInvitePromise]).then(([, invite]) => {
-    if (!invite) return;
-    return openPlayMenu({
-      mode: invite.mode,
-      invite: { ...invite, autoJoin: true },
-    });
-  }).catch((error) => {
-    console.error('[room-invite] failed to open', error);
+// Adds Play with friends to the menu that Devs Listened puts around the game.
+globalThis.DevsListened?.withFriends({ maxPlayers: 4 },
+  (room) => openRoom(room).catch((error) => console.error('[room] failed to open', error)),
+  (error) => {
+    getPlayMenu().then(async (menu) => {
+      await entryReady;
+      menu.showRoomSetup();
+      menu.setRoomError(error.reason);
+    }).catch(() => {});
   });
-}
 window.__GAME_READY = true;
 queuePedestalTexturePrefetch();
 window.__BOOT_TIMINGS = BOOT_TIMINGS;

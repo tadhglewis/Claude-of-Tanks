@@ -1,4 +1,4 @@
-import { MAX_PLAYERS, MAX_SPECTATORS, normalizeRoomCode } from './protocol.js';
+import { MAX_PLAYERS, MAX_SPECTATORS, ROOM_CODE_LENGTH, normalizeRoomCode } from './protocol.js';
 import { normalizePlayerName, uniquePlayerName } from './playerNames.js';
 import { networkCamoId } from '../vehicles/camoPolicy.js';
 
@@ -155,7 +155,9 @@ export function createLobby({
   teamSize = 1,
 } = {}) {
   const code = normalizeRoomCode(roomCode);
-  if (code.length !== 6) throw new LobbyError('invalid_room_code', 'room code must be 6 characters');
+  if (code.length !== ROOM_CODE_LENGTH) {
+    throw new LobbyError('invalid_room_code', `room code must be ${ROOM_CODE_LENGTH} characters`);
+  }
   if (!Number.isInteger(maxPlayers) || maxPlayers < 2 || maxPlayers > MAX_PLAYERS) {
     throw new LobbyError('invalid_capacity', `maxPlayers must be between 2 and ${MAX_PLAYERS}`);
   }
@@ -221,10 +223,9 @@ export function addLobbyPlayer(lobby, {
     if (activePlayers(lobby).length >= lobby.maxPlayers) {
       throw new LobbyError('lobby_full', 'player slots are full');
     }
+    // Everyone who has a place in the room gets a tank, also in a 1 vs 1 lobby.
+    if (activePlayers(lobby).length >= lobby.teamSize * 2 && lobby.teamSize < 7) lobby.teamSize++;
     const teamCap = lobby.teamSize;
-    if (activePlayers(lobby).length >= lobby.teamSize * 2) {
-      throw new LobbyError('lobby_full', 'all human team slots are full');
-    }
     if (countTeam(lobby, targetTeam) >= teamCap) targetTeam = autoTeam(lobby);
     if (countTeam(lobby, targetTeam) >= teamCap) {
       throw new LobbyError('team_full', 'both teams are full');
@@ -239,6 +240,14 @@ export function addLobbyPlayer(lobby, {
     camo,
     rating,
   }));
+  return markChanged(lobby);
+}
+
+/** Give a place to someone who enters in the middle of a battle. */
+export function seatLobbyPlayer(lobby, player, team) {
+  const id = cleanId(player.id);
+  if (!TEAM_SET.has(team)) throw new LobbyError('invalid_team', 'unknown team');
+  lobby.players.set(id, createPlayer({ ...player, id, name: availableName(lobby, player.name, id), team }));
   return markChanged(lobby);
 }
 
@@ -358,7 +367,9 @@ export function applyLobbyCommand(lobby, playerId, command, {
     case 'start': {
       assertHost(lobby, id);
       const players = activePlayers(lobby);
-      if (players.some((entry) => !entry.ready || !entry.specId)) {
+      // Strangers may have walked away from their screen. Nobody waits for them.
+      if (players.some((entry) => !entry.specId ||
+          (!entry.ready && (lobby.mode !== 'public' || entry.id === id)))) {
         throw new LobbyError('players_not_ready', 'every active player must be ready');
       }
       if (!Number.isSafeInteger(command.matchSeed) || command.matchSeed < 0) {

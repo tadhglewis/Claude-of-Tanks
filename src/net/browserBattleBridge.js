@@ -447,6 +447,10 @@ export function createBrowserBattleBridge({
           bIsPlayer: event.bId === id,
           pos: [event.x, event.y, event.z],
         });
+    } else if (event.type === 'commander_changed') {
+      // Someone entered during the battle and took over from a bot.
+      const entity = entities.get(event.id);
+      if (entity) entity.displayName = event.name || null;
     } else if (event.type === 'match_ended') {
         const result = spectator ? 'draw' : event.result === 'draw' ? 'draw'
           : event.result === viewerTeam ? 'victory' : 'defeat';

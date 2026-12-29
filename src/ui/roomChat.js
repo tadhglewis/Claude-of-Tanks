@@ -66,7 +66,7 @@ function isEditingTarget(target) {
     target.tagName === 'SELECT' || target.isContentEditable);
 }
 
-/** Battle chat for browser-hosted private/LAN rooms. */
+/** Battle chat for rooms with friends. */
 export function createRoomChat({
   input,
   onSend = () => false,

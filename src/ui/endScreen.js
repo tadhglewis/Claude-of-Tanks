@@ -439,13 +439,15 @@ export function createEndScreen(bus, host) {
     const me = state.players.find((player) => player.id === playerId);
     const active = state.players.filter((player) => player.team !== 'spectator');
     const readyCount = active.filter((player) => player.ready).length;
-    const everyoneReady = active.length > 0 && readyCount === active.length;
+    // In a public battle nobody waits for strangers who walked away.
+    const everyoneReady = active.length > 0 && (state.mode === 'public'
+      ? !!state.players.find((player) => player.isHost)?.ready : readyCount === active.length);
     const info = el('div', 'es-room-info', panel);
-    const mode = state.mode === 'lan' ? 'LAN room' : 'Private room';
+    const mode = state.mode === 'public' ? 'Public battle' : 'Friends';
     const nextRound = (Number(state.round) || 0) + 1;
     const head = el('div', 'es-room-head', info);
     const modeIcon = el('span', 'es-room-mode-icon', head);
-    modeIcon.innerHTML = uiIconSVG(state.mode === 'lan' ? 'battleLan' : 'battlePrivate', 21);
+    modeIcon.innerHTML = uiIconSVG(state.mode === 'public' ? 'battleLan' : 'battlePrivate', 21);
     const roomTitle = el('span', 'es-room-title', head);
     roomTitle.innerHTML = `<span>${mode}</span><b>${state.roomCode || ''}</b>`;
     const round = el('span', 'es-room-round', head);
