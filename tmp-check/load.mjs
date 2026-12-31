@@ -1,7 +1,9 @@
 import { peer } from './peer.mjs'; const wait=(ms)=>new Promise(r=>setTimeout(r,ms));
+const until=async(f,what)=>{const t=Date.now();while(!f()){if(Date.now()-t>15000)throw new Error('never: '+what+' '+JSON.stringify(P[0].state()).slice(0,600));await wait(50)}};
+const idle=async()=>{for(let i=0;i<15;i++){P[1].ping();await wait(100)}await wait(600);const q=P[1].pings.splice(0).sort((x,y)=>x-y);console.log('answer time in the lobby, middle',q[q.length>>1].toFixed(0),'ms, fastest',q[0].toFixed(0),'ms')};
 const code='B'+Array.from({length:4},()=>'CDFGHJKLM'[Math.random()*9|0]).join('');
 const P=[]; for(const n of ['Ann','Bob','Cyd','Dan'])P.push(await peer(code,n)); 
-for(const p of P)p.s.submit({type:'set_ready',ready:true}); await wait(200); P[0].s.submit({type:'start',matchSeed:42}); await wait(600); console.log('phase',P[1].state().phase,'team size',P[1].state().teamSize);
+for(const p of P)p.s.submit({type:'set_ready',ready:true}); await until(()=>P[0].state().players.filter(x=>x.ready).length>=4,'all ready'); await idle(); P[0].s.submit({type:'start',matchSeed:42}); await until(()=>P.every(p=>p.state().phase==='starting'),'starting'); console.log('phase',P[1].state().phase,'team size',P[1].state().teamSize);
 const M=await Promise.all(P.map(p=>p.begin())); for(const m of M)m.ready(); await wait(6500); console.log('phase',P[1].state().phase);
 const drive={throttle:1,steer:0,brake:false,fire:false,aimYaw:0,aimPitch:0,shellSlot:0,actionBits:0};
 const go=setInterval(()=>P.forEach((p,i)=>{if(p.ws.readyState!==1||p.gone)return;M[i].submitInput(drive,0);if(Math.random()<.1)p.ping()}),33);
