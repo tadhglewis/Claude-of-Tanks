@@ -1883,8 +1883,7 @@ function teleMissM(rec, pos) {
   const cy = tgt.state.pos.y + tgt.spec.dims.heightM * 0.5;
   return Math.round(Math.hypot(pos[0] - tgt.state.pos.x, pos[1] - cy, pos[2] - tgt.state.pos.z) * 100) / 100;
 }
-bus.on('shell:fired', (ev) => {
-  if (!ev.isPlayer) return;
+function kickCameraForShot(ev) {
   // Network authority owns firing, so the bridge supplies the barrel stroke
   // and this client-side layer restores the same camera/FOV recoil used by
   // local battles. Local simulation already applies it in state.js.
@@ -1900,6 +1899,11 @@ bus.on('shell:fired', (ev) => {
       rig.recoilKick((0.006 + caliberK * 0.011) * recoilScale, recoilScale);
     }
   }
+}
+bus.on('shot:shown', kickCameraForShot);
+bus.on('shell:fired', (ev) => {
+  if (!ev.isPlayer) return;
+  if (!ev.shown) kickCameraForShot(ev);
   const tgt = teleTargetFor(ev.muzzlePos, ev.dir);
   playerShellLog.push({
     shellId: ev.shellId, t: Math.round(game.timeS * 100) / 100,
@@ -3083,6 +3087,7 @@ async function presentNetworkBattle({
     viewerId,
     spectator,
     worldCollision: world,
+    predictShots: !!networkMatch?.onServer,
   });
   await networkBridge.prepareRoster(matchPlayers, (fraction, specId) => {
     battleLoad.progress(0.56 + fraction * 0.27, `Painting ${getSpec(specId)?.name || specId}`);

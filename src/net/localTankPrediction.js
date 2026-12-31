@@ -11,6 +11,9 @@ const REST_HORIZONTAL_DEADZONE_M = 0.03;
 const REST_VERTICAL_DEADZONE_M = 0.025;
 const REST_HULL_ANGLE_DEADZONE_RAD = 0.0035;
 const MAX_INPUT_HISTORY = 240;
+// How fast the measured distance between the two clocks follows a new sample, and when it starts again.
+const CLOCK_ALPHA = 0.1;
+const CLOCK_RESET_S = 0.1;
 const CORRECTION_KEYS = Object.freeze([
   'x', 'y', 'z', 'yaw', 'pitch', 'roll', 'turretYaw', 'gunPitch',
 ]);
@@ -157,6 +160,9 @@ export class LocalTankPredictor {
       },
     };
     this.history = [];
+    // Time in inputs, and how far the authority's clock is ahead of it.
+    this.inputClockS = 0;
+    this.clockDeltaS = null;
     this.initialized = false;
     this.lastRecordedSeq = null;
     this.lastAuthorityTick = -1;
@@ -185,12 +191,15 @@ export class LocalTankPredictor {
         // belong to the dead transport and must not be replayed into the new
         // authority stream.
         this.history.length = 0;
+        this.clockDeltaS = null;
       }
     }
     this.lastRecordedSeq = inputSeq;
     this.motionIntent = hasDriveIntent(input);
     if (this.motionIntent) this.holdRestingHull = false;
-    this.history.push({ input: { ...input }, elapsedS, inputSeq });
+    const startS = this.inputClockS;
+    this.inputClockS += elapsedS;
+    this.history.push({ input: { ...input }, elapsedS, startS, inputSeq });
     if (this.history.length > MAX_INPUT_HISTORY) {
       this.history.shift();
       this.stats.droppedHistory++;
@@ -200,7 +209,7 @@ export class LocalTankPredictor {
     return true;
   }
 
-  reconcile({ tick, ackInputSeq = null, entity: snapshot } = {}, elapsedS = 0,
+  reconcile({ tick, ackInputSeq = null, ackInputTicks = null, serverTimeMs = 0, entity: snapshot } = {}, elapsedS = 0,
     destroyed = false) {
     if (!snapshot || !Number.isSafeInteger(tick) || tick <= this.lastAuthorityTick) return false;
     this.lastAuthorityTick = tick;
@@ -222,16 +231,22 @@ export class LocalTankPredictor {
       yaw: shown.yaw, pitch: shown.visualPitch, roll: shown.visualRoll,
       turretYaw: shown.turretYaw, gunPitch: shown.gunPitch,
     };
+    const isTimed = Number.isSafeInteger(ackInputTicks);
     if (Number.isSafeInteger(ackInputSeq) && ackInputSeq >= 0) {
       let writeIndex = 0;
       for (const frame of this.history) {
-        if (isSequenceNewer(frame.inputSeq, ackInputSeq)) this.history[writeIndex++] = frame;
+        if (isSequenceNewer(frame.inputSeq, ackInputSeq) || (isTimed && frame.inputSeq === ackInputSeq)) {
+          this.history[writeIndex++] = frame;
+        }
       }
       this.history.length = writeIndex;
     }
     applyAuthority(this.simEntity.state, snapshot);
+    const fromS = isTimed ? this.authorityTime(ackInputSeq, ackInputTicks, serverTimeMs / 1000) : -Infinity;
     for (const frame of this.history) {
-      advance(this.simEntity, frame.input, frame.elapsedS, this.heightField, this.collide);
+      const leftS = Math.min(frame.elapsedS, frame.startS + frame.elapsedS - fromS);
+      if (leftS <= 0) continue;
+      advance(this.simEntity, frame.input, leftS, this.heightField, this.collide);
       this.stats.replayedInputs++;
     }
     const predicted = this.simEntity.state;
@@ -266,6 +281,22 @@ export class LocalTankPredictor {
     }
     this.present(elapsedS);
     return true;
+  }
+
+  /**
+   * How far the authority's pose is on our own input clock. It holds an input
+   * until the next one arrives, which is anything from no tick to three. So
+   * counting whole inputs is wrong by up to half a metre at full speed, and
+   * differently each time. The distance between the clocks hardly changes.
+   */
+  authorityTime(ackInputSeq, ackInputTicks, serverS) {
+    const frame = this.history[0];
+    if (frame?.inputSeq === ackInputSeq) {
+      const sampleS = serverS - ackInputTicks * SIM_DT - frame.startS;
+      const isFar = this.clockDeltaS == null || Math.abs(sampleS - this.clockDeltaS) > CLOCK_RESET_S;
+      this.clockDeltaS = isFar ? sampleS : this.clockDeltaS + (sampleS - this.clockDeltaS) * CLOCK_ALPHA;
+    }
+    return this.clockDeltaS == null ? -Infinity : serverS - this.clockDeltaS;
   }
 
   present(elapsedS = 0) {

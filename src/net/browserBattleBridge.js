@@ -13,6 +13,9 @@ import { createSpecialActionState } from '../sim/specialActions.js';
 const POS_SCALE = 100;
 const VEL_SCALE = 100;
 const MAP_HALF_M = 508;
+// How long a shot that is already shown waits for the authority to confirm it.
+const SHOT_CONFIRM_S = 1.5;
+const _shotDir = new Vector3();
 const _muzzleTip = new Vector3(); // §5.362 twin-plant flash-origin scratch
 
 function hashString(value) {
@@ -43,6 +46,7 @@ export function createBrowserBattleBridge({
   viewerId,
   spectator = false,
   worldCollision = null,
+  predictShots = false,
   createTankVisual = createTank,
   prepareVisualTextures = prebakeSharedTextures,
 } = {}) {
@@ -62,6 +66,8 @@ export function createBrowserBattleBridge({
   const destructionCause = new Map();
   const nearbyPredictionObstacles = [];
   let appliedDestructibleRevision = -1;
+  // Seconds left for the authority to confirm the shot that is already shown.
+  let shownShotS = 0;
 
   function collidePrediction(entity, pos, _radius, outPush) {
     outPush.set(0, 0, 0);
@@ -317,37 +323,69 @@ export function createBrowserBattleBridge({
     game.shells = liveShells;
   }
 
+  /**
+   * §5.362 fleet recoil in networked battles: play the same presentation
+   * recuperator stroke the local sim would (state.js tryFire wiring) on the
+   * shooter's first-party visual, so flash and barrel throw share one event.
+   * Twin-plant ids flash at the firing barrel's tip: the visual owns the
+   * alternation cursor here, and ballistics stay with the authority.
+   */
+  function kickBarrel(shooter, shellSpec, muzzlePos) {
+    if (!shooter?.visual?.recoilKick) return { muzzlePos, muzzleIndex: -1 };
+    const muzzleIndex = shooter.visual.recoilKick(0, shotRecoilScale(shooter.spec, shellSpec));
+    if (muzzleIndex == null || !shooter.visual.gunMuzzleWorld) return { muzzlePos, muzzleIndex };
+    shooter.visual.gunMuzzleWorld(_muzzleTip, muzzleIndex);
+    return { muzzlePos: [_muzzleTip.x, _muzzleTip.y, _muzzleTip.z], muzzleIndex };
+  }
+
+  /**
+   * Show the viewer's own shot at the click: flash, sound and recoil. The
+   * shell, its hit and the ammunition wait for the authority, whose
+   * `shell_fired` then arrives as already `shown`.
+   */
+  function showOwnShot(own, input, dt) {
+    shownShotS = Math.max(0, shownShotS - dt);
+    const { combat, visual, spec, specialAction } = own;
+    if (!predictShots || shownShotS > 0 || !input.fire || !visual?.gunDirWorld || !visual.gunMuzzleWorld ||
+        combat.destroyed || combat.reload.t > 0 || combat.magazine?.rounds <= 0 ||
+        combat.modules?.gun?.state === 'red' || specialAction?.pendingFire ||
+        input.shellSlot !== combat.shellSlot) return;
+    const shellSpec = spec.gun.shells[combat.shellSlot];
+    // A missile leaves its rail when the authority says so: the cursor steers it.
+    if (!shellSpec || shellSpec.guided) return;
+    shownShotS = SHOT_CONFIRM_S;
+    visual.gunDirWorld(_shotDir);
+    visual.gunMuzzleWorld(_muzzleTip);
+    const shot = kickBarrel(own, shellSpec, [_muzzleTip.x, _muzzleTip.y, _muzzleTip.z]);
+    bus?.emit('shot:shown', {
+      ...shot,
+      shooterId: id,
+      isPlayer: true,
+      shellType: shellSpec.type,
+      shellName: shellSpec.name,
+      weaponSound: shellSpec.soundProfile || spec.gun.soundProfile || null,
+      caliberMm: shellSpec.caliberMm,
+      dir: [_shotDir.x, _shotDir.y, _shotDir.z],
+    });
+  }
+
   function emitEvent(event) {
     if (!bus || typeof bus.emit !== 'function') return;
     if (event.type === 'shell_fired') {
         const shooter = entities.get(event.shooterId);
-        // §5.362 fleet recoil in networked battles: the authoritative sim
-        // fires server-side, so play the same presentation recuperator
-        // stroke the local sim would (state.js tryFire wiring) on the
-        // shooter's first-party visual — flash and barrel throw share this
-        // one event. Belt rounds resolve the shared rapid scale from the
-        // fired shell exactly like the local path.
-        let muzzlePos = [event.x, event.y, event.z];
-        let shellSpec = null;
-        let muzzleIndex = -1;
-        if (shooter && shooter.visual && shooter.visual.recoilKick) {
-          const shells = (shooter.spec && shooter.spec.gun && shooter.spec.gun.shells) || [];
-          shellSpec = shells.find((s) => s.name === event.shellName)
-            || shells.find((s) => s.type === event.shellType) || null;
-          muzzleIndex = shooter.visual.recoilKick(
-            0, shotRecoilScale(shooter.spec, shellSpec));
-          // Twin-plant ids: the flash spawns at the firing barrel's tip
-          // (the visual owns the alternation cursor here — the server's
-          // center-bore ballistics stay authoritative for the shell).
-          if (muzzleIndex != null && shooter.visual.gunMuzzleWorld) {
-            shooter.visual.gunMuzzleWorld(_muzzleTip, muzzleIndex);
-            muzzlePos = [_muzzleTip.x, _muzzleTip.y, _muzzleTip.z];
-          }
-        }
+        const shells = shooter?.spec?.gun?.shells || [];
+        const shellSpec = shells.find((shell) => shell.name === event.shellName)
+          || shells.find((shell) => shell.type === event.shellType) || null;
+        const shown = shownShotS > 0 && event.shooterId === id;
+        if (shown) shownShotS = 0;
+        const { muzzlePos, muzzleIndex } = shown
+          ? { muzzlePos: [event.x, event.y, event.z], muzzleIndex: -1 }
+          : kickBarrel(shooter, shellSpec, [event.x, event.y, event.z]);
         bus.emit('shell:fired', {
           shellId: event.shellId,
           shooterId: event.shooterId,
           isPlayer: event.shooterId === id,
+          shown,
           shellType: event.shellType,
           shellName: event.shellName,
           weaponSound: event.weaponSound || shellSpec?.soundProfile
@@ -623,7 +661,9 @@ export function createBrowserBattleBridge({
   function recordInput(input, dt, inputSeq) {
     if (spectator || snapshotPhase !== 'playing') return false;
     const own = entities.get(id);
-    return own?.predictor?.recordInput(input, dt, inputSeq) || false;
+    if (!own?.predictor) return false;
+    showOwnShot(own, input, dt);
+    return own.predictor.recordInput(input, dt, inputSeq);
   }
 
   function getPredictionStats() {

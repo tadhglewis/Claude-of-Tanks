@@ -3048,11 +3048,16 @@ export function createFx(engineCtx, heightField, { seed = 5000 } = {}) {
      * @param {object} bus injected event bus
      */
     bindBus(bus) {
-      bus.on('shell:fired', (e) => {
+      const flash = (e) => {
         _v3.set(e.muzzlePos[0], e.muzzlePos[1], e.muzzlePos[2]);
         _v4.set(e.dir[0], e.dir[1], e.dir[2]);
         fx.muzzleFlash(_v3, _v4, e.caliberMm);
         if (e.shellType === 'APFSDS') spawnSabotPetals(_v3, _v4);
+      };
+      // Online, the player's own shot is shown before the authority confirms it.
+      bus.on('shot:shown', flash);
+      bus.on('shell:fired', (e) => {
+        if (!e.shown) flash(e);
         // world-dressing r1: remember the shell's type so its world impact
         // can size the destructible-prop blast (HE clears a radius), and
         // seed its sweep tail at the muzzle — a fast shell can be born and

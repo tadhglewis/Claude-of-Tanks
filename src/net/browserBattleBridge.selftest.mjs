@@ -118,4 +118,45 @@ assert.equal(busEvents.at(-1)?.payload?.reason, 'network_disconnect');
 assert.equal(bridge.endDisconnected(), false, 'disconnect resolution is idempotent');
 
 bridge.dispose();
+// A match server is far away, so the viewer's own shot shows at the click and only once.
+{
+  const heard = [];
+  let kicks = 0;
+  const own = createBrowserBattleBridge({
+    engineCtx: { scene, anisotropy: 1 },
+    game: { allTanks: [], tanks: [], shells: [], timeS: 0 },
+    bus: { emit(type, payload) { heard.push({ type, payload }); } },
+    viewerId: 'guest',
+    predictShots: true,
+    worldCollision: { heightField: { getHeightAt: () => 0, getGroundType: () => 'grass', getNormalAt: () => new Vector3(0, 1, 0) } },
+    createTankVisual: (...args) => Object.assign(fakeVisual(...args), {
+      recoilKick() { kicks++; return 0; },
+      gunDirWorld(out) { return out.set(0, 0, 1); },
+    }),
+    prepareVisualTextures: async () => {},
+  });
+  await own.prepareRoster([{ id: 'guest', name: 'Guest', specId: 'm1a2', camo: 'winter', team: 'bravo' }]);
+  let tick = 0;
+  const see = (reloadS, events = []) => own.apply({
+    tick: ++tick, serverTimeMs: tick * 50, entities: [{ ...entity('guest', 'bravo', 0, 0), reloadS }], shells: [],
+    meta: { phase: 'playing', destructibleRevision: 0, destroyedObstacleIndices: [] },
+  }, 1 / 60, events);
+  const input = { throttle: 0, steer: 0, brake: false, fire: true, shellSlot: 0, aimYaw: 0, aimPitch: 0, actionBits: 0 };
+  const count = (type) => heard.filter((event) => event.type === type).length;
+  const confirm = { type: 'shell_fired', shellId: 5, shooterId: 'guest', shellType: 'APFSDS', caliberMm: 120,
+    velocityMps: 1650, timeS: 1, x: 0, y: 2, z: 0, dx: 0, dy: 0, dz: 1 };
+  see(3);
+  own.recordInput(input, 1 / 60, 1);
+  assert.equal(count('shot:shown'), 0, 'a gun that reloads stays silent');
+  see(0);
+  for (let seq = 2; seq < 12; seq++) own.recordInput(input, 1 / 60, seq);
+  assert.equal(count('shot:shown'), 1, 'holding the button shows one shot until the authority answers');
+  see(6, [confirm]);
+  assert.equal(heard.findLast((event) => event.type === 'shell:fired').payload.shown, true);
+  assert.equal(kicks, 1, 'the confirmed shot does not kick the barrel again');
+  see(6, [{ ...confirm, shellId: 6 }]);
+  assert.equal(heard.findLast((event) => event.type === 'shell:fired').payload.shown, false);
+  assert.equal(kicks, 2, 'a shot that was not shown yet still is');
+  own.dispose();
+}
 console.log('browserBattleBridge.selftest: hidden authority-pose reveal passed');
