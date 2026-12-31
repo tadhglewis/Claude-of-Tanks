@@ -1,0 +1,13 @@
+import { peer } from './peer.mjs'; const wait=(ms)=>new Promise(r=>setTimeout(r,ms));
+const code='B'+Array.from({length:4},()=>'CDFGHJKLM'[Math.random()*9|0]).join('');
+const P=[]; for(const n of ['Ann','Bob','Cyd','Dan'])P.push(await peer(code,n)); 
+for(const p of P)p.s.submit({type:'set_ready',ready:true}); await wait(200); P[0].s.submit({type:'start',matchSeed:42}); await wait(600); console.log('phase',P[1].state().phase,'team size',P[1].state().teamSize);
+const M=await Promise.all(P.map(p=>p.begin())); for(const m of M)m.ready(); await wait(6500); console.log('phase',P[1].state().phase);
+const drive={throttle:1,steer:0,brake:false,fire:false,aimYaw:0,aimPitch:0,shellSlot:0,actionBits:0};
+const go=setInterval(()=>P.forEach((p,i)=>{if(p.ws.readyState!==1||p.gone)return;M[i].submitInput(drive,0);if(Math.random()<.1)p.ping()}),33);
+const own=(i)=>({...M[i].update(performance.now()).entities.find(e=>e.id===P[i].id)}); const d=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z).toFixed(1)+' m';
+await wait(300); let a=own(1); for(const p of P){p.st.bytes=p.st.msgs=p.st.out=0} const t0=performance.now(); 
+await wait(8000); const s=(performance.now()-t0)/1000; console.log('Bob drove',d(a,own(1)));
+console.log('per player per second: in',(P[1].st.bytes/s/1000).toFixed(1),'KB',(P[1].st.msgs/s).toFixed(0),'messages; out',(P[1].st.out/s/1000).toFixed(1),'KB');
+P[0].gone=true; P[0].room.leave(); console.log('Ann, who leads, leaves'); await wait(1000); a=own(1); await wait(4000); console.log('phase',P[1].state().phase,'Bob drove',d(a,own(1)),'leader now',P[1].state().players.find(x=>x.isHost)?.name);
+const q=P[1].pings.sort((x,y)=>x-y); console.log('answer time here, middle',q[q.length>>1].toFixed(1),'ms, slowest',q.at(-1).toFixed(1),'ms; errors',P.flatMap((p)=>p.s.runtime.errors).length); process.exit();

@@ -1,0 +1,12 @@
+import { chromium } from 'playwright'; const t0=Date.now(), log=(...a)=>console.log(((Date.now()-t0)/1000).toFixed(1),...a), wait=(ms)=>new Promise(r=>setTimeout(r,ms));
+const L='BCDFGHJKLMNPQRSTVWXZ', code=Array.from({length:5},()=>L[Math.random()*L.length|0]).join('');
+const b=await chromium.launch({headless:true,args:['--use-angle=metal','--ignore-gpu-blocklist']}); const p=await (await b.newContext({viewport:{width:1280,height:720}})).newPage();
+p.on('pageerror',e=>log('PAGEERROR',e.message.slice(0,200))); p.on('websocket',w=>{log('socket',w.url());w.on('close',()=>log('socket closed'))});
+await p.goto(`https://devslistened-matches.tadhglewis.workers.dev/claude-of-tanks/${code}`); await wait(4000);
+const f=p.frames().find(f=>f.url().includes('claude-of-tanks.tadhglewis.com')); log('frame',f?.url()); await p.screenshot({path:'1-open.png'});
+try{ await f.waitForFunction('window.__GAME_READY===true',null,{timeout:90000}); await f.waitForSelector('.room.connected',{timeout:40000}); log('in the lobby'); await p.screenshot({path:'2-lobby.png'});
+ const click=(re)=>f.evaluate(s=>{const x=[...document.querySelectorAll('button')].find(e=>new RegExp(s,'i').test(e.textContent)&&e.offsetParent&&!e.disabled);x?.click();return x?.textContent.trim()},re);
+ log('clicked',await click("i'm ready")); await wait(1500); log('clicked',await click('start match'));
+ await f.waitForFunction(()=>window.__NETWORK_ENTRY_FAILURE||(window.__DEBUG?.game.phase==='battle'&&window.__DEBUG.game.player),null,{timeout:120000}); log('in battle',await f.evaluate('JSON.stringify(window.__NETWORK_ENTRY_FAILURE)'));
+ await wait(8000); await p.mouse.click(640,300); await wait(1000); const at=()=>f.evaluate(()=>{const s=window.__DEBUG.game.player.state.pos;return [s.x,s.z]}); const x=await at(); await p.keyboard.down('KeyW'); await wait(6000); await p.screenshot({path:'3-battle.png'}); await p.keyboard.up('KeyW'); const y=await at(); log('drove',Math.hypot(x[0]-y[0],x[1]-y[1]).toFixed(1),'m');
+}catch(e){log('FAILED',e.message.slice(0,300)); await p.screenshot({path:'fail.png'})} await b.close();
