@@ -123,6 +123,59 @@ function createPersistentRoomController(session) {
   };
 }
 
+/** Everyone who came through the network goes from the lobby to the match. */
+function attachLobbyPlayers(host, session, lobby) {
+  const playerById = new Map(lobby.players.map((player) => [player.id, player]));
+  for (const channel of session.takeMatchChannels()) {
+    const player = playerById.get(channel.peerId);
+    host.attachPeer({ peerId: channel.peerId, transport: channel.transport,
+      metadata: { mode: lobby.mode || 'private', spectator: player?.team === 'spectator' } });
+    for (const message of channel.pendingMessages || []) {
+      host.acceptPeerMessage(channel.peerId, message);
+    }
+  }
+}
+
+/**
+ * Run the match of a room on a match server. Nobody plays here, so unlike in a
+ * browser there is no player of its own and no picture.
+ */
+export function beginServerMatch({
+  session, lobbyState, simulationFactory = createAuthoritativeMatch, worldCollisionOf,
+} = {}) {
+  let mapId;
+  let players;
+  let simulation;
+  const load = (state) => {
+    const lobby = validateStartingLobby(state);
+    mapId = resolvePrivateMatchMap(lobby);
+    players = buildPrivateMatchPlayers(lobby);
+    simulation = simulationFactory({
+      players, mapId, seed: lobby.matchSeed, worldCollision: worldCollisionOf(mapId),
+    });
+    return lobby;
+  };
+  const lobby = load(lobbyState);
+  const host = new AuthoritativeMatchRuntime({
+    simulation, roomController: createPersistentRoomController(session), maxCatchUpTicks: 6,
+  });
+  session.bindBattle({
+    host,
+    get simulation() { return simulation; },
+    get mapId() { return mapId; },
+    get players() { return players; },
+  });
+  attachLobbyPlayers(host, session, lobby);
+  return {
+    host,
+    get simulation() { return simulation; },
+    prepareRound(state) {
+      const next = load(state);
+      host.replaceSimulation(simulation, { round: next.round });
+    },
+  };
+}
+
 /**
  * Switch a browser-hosted room from lobby messages to authoritative match
  * messages without replacing its open transports.
@@ -179,14 +232,7 @@ export function beginPrivateHostMatch({
       mode: lobby.mode || 'private',
       spectator: playerById.get(hostId)?.team === 'spectator',
     } });
-  for (const channel of session.takeMatchChannels()) {
-    const player = playerById.get(channel.peerId);
-    host.attachPeer({ peerId: channel.peerId, transport: channel.transport,
-      metadata: { mode: lobby.mode || 'private', spectator: player?.team === 'spectator' } });
-    for (const message of channel.pendingMessages || []) {
-      host.acceptPeerMessage(channel.peerId, message);
-    }
-  }
+  attachLobbyPlayers(host, session, lobby);
   client.connect({ mode: lobby.mode || 'private' });
 
   return {

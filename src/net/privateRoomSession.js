@@ -7,26 +7,30 @@ import { RoomWire, createConnectionId } from './roomTransport.js';
 
 /** How many people play together. Bots take the other places. */
 export const MAX_ROOM_PLAYERS = 4;
-const JOIN = 'tank-join';
+export const JOIN = 'tank-join';
 const HOST = 'tank-host';
 const ENTER = 'tank-enter';
 const WAIT = 'tank-wait';
 const CONNECT_TIMEOUT_MS = 12_000;
+/** Who a player hears from when our own server runs the match. */
+const SERVER = 'server';
 
-function roomInfoOf(room, mode) {
+function roomInfoOf(room, mode, me = room.me) {
   return {
-    peerId: room.me.id,
-    hostId: room.host?.id || room.me.id,
+    peerId: me.id,
+    hostId: room.host?.id || me.id,
     roomCode: room.code,
     maxPlayers: MAX_ROOM_PLAYERS,
     mode,
   };
 }
 
-/** The lobby and the match of the player who hosts a Devs Listened room. */
+/** The lobby and the match of a Devs Listened room, for the player who hosts it or for a match server. */
 export class PrivateRoomHostSession {
   constructor({
     room,
+    /** Who leads the lobby. On a match server that is a player it isn't itself. */
+    host = room?.me,
     mode = 'private',
     hostSpecId = null,
     hostEquipment = [],
@@ -39,10 +43,10 @@ export class PrivateRoomHostSession {
     onStart = null,
     onError = null,
   } = {}) {
-    if (!room?.me || !room.code) throw new TypeError('an open room is required');
+    if (!host || !room.code) throw new TypeError('an open room is required');
     this.room = room;
     this.role = 'host';
-    this.roomInfo = roomInfoOf(room, mode);
+    this.roomInfo = roomInfoOf(room, mode, host);
     this.isVehicleAllowed = isVehicleAllowed;
     this.isCamoAllowed = isCamoAllowed;
     this.isMapAllowed = isMapAllowed;
@@ -53,8 +57,8 @@ export class PrivateRoomHostSession {
     this.waiting = new Map();
     this.lobby = createLobby({
       roomCode: room.code,
-      hostId: room.me.id,
-      hostName: room.me.name,
+      hostId: host.id,
+      hostName: host.name,
       hostSpecId,
       hostEquipment,
       hostCamo,
@@ -73,7 +77,7 @@ export class PrivateRoomHostSession {
       this.runtime.onState(() => this.#describe()),
     ];
     // For players who were here before this lobby, such as when the last host left.
-    room.send(HOST, {});
+    if (room.me) room.send(HOST, {});
     this.#describe();
   }
 
@@ -202,19 +206,22 @@ export class PrivateRoomClientSession {
     room,
     mode = 'private',
     selection = {},
+    /** The battlefield and team size, if this player turns out to lead the lobby on a match server. */
+    lobby = {},
     onEnter = null,
     onWait = null,
     timeoutMs = CONNECT_TIMEOUT_MS,
   } = {}) {
-    if (!room?.me || !room.host || room.isHost) throw new TypeError('a room with another host is required');
+    if (!room?.me || room.isHost) throw new TypeError('a room with another host is required');
     this.room = room;
     this.role = 'client';
     this.roomInfo = roomInfoOf(room, mode);
     this.closed = false;
     const connection = createConnectionId();
+    const hostId = room.host?.id || SERVER;
     this.wire = new RoomWire(room);
     this.runtime = new MatchClientRuntime({
-      transport: this.wire.open(room.host.id, connection),
+      transport: this.wire.open(hostId, connection),
       playerId: room.me.id,
     });
     let settle;
@@ -227,17 +234,17 @@ export class PrivateRoomClientSession {
     this.unsubscribe = [
       this.runtime.onRoomState(connected),
       room.on(WAIT, (data, from) => {
-        if (!from.isHost || data?.connection !== connection) return;
+        if (from.id !== hostId || data?.connection !== connection) return;
         connected();
         if (onWait) onWait();
       }),
       room.on(ENTER, (data, from) => {
-        if (!from.isHost || data?.connection !== connection || !Array.isArray(data.players)) return;
+        if (from.id !== hostId || data?.connection !== connection || !Array.isArray(data.players)) return;
         connected();
         if (onEnter) onEnter(data);
       }),
     ];
-    room.send(JOIN, { connection, selection }, 'host');
+    room.send(JOIN, { connection, selection, lobby }, 'host');
     this.runtime.connect({ mode, phase: 'lobby' });
   }
 

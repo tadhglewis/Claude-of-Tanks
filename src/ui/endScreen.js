@@ -27,6 +27,7 @@
  * base-capture mechanic, so no capture stat is fabricated.
  */
 
+import { leadsLobby } from '../net/lobby.js';
 import { FONT_STACK, FONT_COND, ensureFonts } from './fonts.js';
 import { createElement as el, ensureStyle } from './dom.js';
 import { iconUrl, maskIcon } from './icons.js';
@@ -485,7 +486,7 @@ export function createEndScreen(bus, host) {
         bus.emit('ui:roomReady', { ready: !me.ready });
       });
     }
-    if (roomContext.role === 'host') {
+    if (leadsLobby(state, playerId)) {
       const start = el('button', `cot-es-btn ghost${everyoneReady ? ' can-start' : ''}`, controls);
       start.type = 'button';
       start.innerHTML = `<span class="btn-inner">${uiIconSVG(everyoneReady ? 'rematch' : 'clock', 17)}` +
