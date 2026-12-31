@@ -2486,7 +2486,8 @@ export function createAudio() {
    * @param {{on: (ev: string, fn: Function) => Function}} bus injected event bus
    */
   function bindBus(bus) {
-    bus.on('shell:fired', (e) => { if (ctx) onShellFired(e); });
+    bus.on('shell:fired', (e) => { if (ctx && !e.shown) onShellFired(e); });
+    bus.on('shot:shown', (e) => { if (ctx) onShellFired(e); });
     bus.on('shell:hit', (e) => { if (ctx) onShellHit(e); });
     // Shells that terminate in the world (dirt/rubble) were silent before the
     // SOUND overhaul — fx already keyed off this event, audio now does too.

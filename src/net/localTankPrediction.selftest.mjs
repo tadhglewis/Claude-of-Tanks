@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { Vector3 } from 'three';
-import { createTankState } from '../sim/movement.js';
+import { createTankState, updateTank } from '../sim/movement.js';
 import { LocalTankPredictor } from './localTankPrediction.js';
 import { SNAPSHOT_FLAGS } from './snapshot.js';
 
@@ -179,6 +179,52 @@ assert.equal(predictor.getStats().pendingInputs, 1,
     `replay integrates gravity into vertical velocity (${flightEntity.state.verticalSpeed})`);
   assert.ok(flightEntity.state.pos.z > 0.7,
     'airborne replay preserves authoritative horizontal momentum');
+}
+
+// A whole drive against an authority that is far away, with uneven delays. It holds each input until the next arrives.
+{
+  const far = { spec: SPEC, state: createTankState(SPEC, new Vector3(), 0), combat: null, contactGeom: null, rigidGear: false };
+  const near = { ...far, state: createTankState(SPEC, new Vector3(), 0),
+    input: { throttle: 0, steer: 0, brake: false, fire: false, shellSlot: 0, aimPoint: new Vector3() } };
+  const ours = new LocalTankPredictor({ entity: far, heightField: FIELD });
+  let random = 7;
+  const delay = () => { random = (random * 16807) % 2147483647; return 140 + (random % 9); };
+  const toServer = [];
+  const toUs = [];
+  let held = null, heldTicks = 0, seq = 0, tick = 0, sentAt = -Infinity;
+  const errors = [];
+  for (let ms = 0; ms < 20_000; ms++) {
+    while (toServer[0]?.at <= ms) { held = toServer.shift(); heldTicks = 0; }
+    if (Math.floor(ms * 0.06) > tick) {
+      tick++;
+      if (held) {
+        near.input.throttle = held.input.throttle;
+        near.input.steer = held.input.steer;
+        near.input.aimPoint.set(0, 0, 1000);
+        heldTicks++;
+        updateTank(near, FIELD, 1 / 60, null);
+      }
+      if (tick % 3 === 0) {
+        const { pos, yaw, speed, turretYaw, gunPitch } = near.state;
+        toUs.push({ at: ms + delay(), snapshot: { ...authority(tick, held?.seq ?? null, pos.x, pos.z, {
+          vx: Math.sin(yaw) * speed, vz: Math.cos(yaw) * speed, yaw, turretYaw, gunPitch }),
+        ackInputTicks: heldTicks, serverTimeMs: tick * 1000 / 60 } });
+      }
+    }
+    if (ms % 16 === 0) {
+      const input = { ...driving, steer: ms % 6000 > 4500 ? 1 : 0 };
+      ours.recordInput(input, 0.016, ++seq);
+      if (ms - sentAt >= 33) { sentAt = ms; toServer.push({ at: ms + delay(), input, seq }); }
+      while (toUs[0]?.at <= ms) {
+        ours.reconcile(toUs.shift().snapshot, 0.016);
+        if (ms > 2000) errors.push(ours.stats.lastPositionErrorM);
+      }
+    }
+  }
+  errors.sort((a, b) => b - a);
+  assert.ok(Math.abs(far.state.speed) > 12, 'the drive is at full speed');
+  assert.ok(errors[Math.floor(errors.length * 0.05)] < 0.2 && errors[0] < 0.4,
+    `a far authority hardly corrects a steady drive (95% ${errors[Math.floor(errors.length * 0.05)]}, most ${errors[0]})`);
 }
 
 console.log('localTankPrediction.selftest: replay, parked stability, correction, and reconnect passed');

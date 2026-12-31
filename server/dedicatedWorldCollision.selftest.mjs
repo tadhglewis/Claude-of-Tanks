@@ -5,28 +5,33 @@ import {
   dedicatedCollisionManifestStats,
 } from './dedicatedWorldCollision.js';
 import { MAP_IDS } from '../src/world/maps/index.js';
+import { worldSourceHash } from '../tools/world-source-hash.mjs';
+import manifests from './world-collision-manifests.json' with { type: 'json' };
+
+assert.equal(manifests.source, worldSourceHash(),
+  'src/world changed, so walls may stand elsewhere than the server thinks: run `npm run capture:collision`');
 
 const expected = {
-  verdant: [3826, 473, 4114],
-  desert: [1749, 550, 1255],
-  winter: [3647, 527, 2890],
-  urban: [1757, 978, 606],
-  coastal: [2234, 464, 1603],
-  autumn: [3747, 477, 3997],
-  steppe: [1327, 531, 514],
-  railyard: [1112, 459, 425],
-  frontier: [4334, 595, 4512],
-  fjord: [3555, 592, 2752],
-  delta: [4913, 392, 6157],
-  badlands: [2035, 729, 1063],
-  monsoon: [5975, 674, 7754],
-  alpine: [4879, 719, 3897],
-  caldera: [2962, 844, 1868],
-  foundry: [2155, 587, 1167],
-  ruinspires: [1716, 1254, 22],
-  blackglass: [1976, 905, 737],
-  titan_gorge: [1962, 1008, 669],
-  skybridge: [2245, 964, 1052],
+  verdant: [3824, 493, 4091],
+  desert: [1780, 572, 1250],
+  winter: [3566, 547, 2765],
+  urban: [1778, 995, 606],
+  coastal: [2208, 467, 1552],
+  autumn: [3708, 500, 3860],
+  steppe: [1425, 546, 601],
+  railyard: [1149, 481, 425],
+  frontier: [4338, 599, 4512],
+  fjord: [3558, 595, 2752],
+  delta: [4917, 396, 6157],
+  badlands: [2040, 734, 1063],
+  monsoon: [5980, 679, 7754],
+  alpine: [4884, 722, 3897],
+  caldera: [2967, 849, 1868],
+  foundry: [2161, 593, 1167],
+  ruinspires: [1721, 1259, 22],
+  blackglass: [1982, 911, 737],
+  titan_gorge: [1968, 1014, 669],
+  skybridge: [2251, 970, 1052],
 };
 const stats = dedicatedCollisionManifestStats();
 assert.deepEqual(Object.keys(stats), MAP_IDS, 'manifest order and map registry stay in lockstep');

@@ -454,7 +454,7 @@ export class SnapshotBuffer {
     this.olderById = new Map();
     this.decodeScratchA = {};
     this.decodeScratchB = {};
-    this.immediateAuthority = { tick: 0, serverTimeMs: 0, ackInputSeq: 0, entity: {} };
+    this.immediateAuthority = { tick: 0, serverTimeMs: 0, ackInputSeq: 0, ackInputTicks: null, entity: {} };
   }
 
   push(snapshot, receivedAtMs = null) {
@@ -599,6 +599,7 @@ export class SnapshotBuffer {
         immediateAuthority.tick = latest.tick;
         immediateAuthority.serverTimeMs = latest.serverTimeMs;
         immediateAuthority.ackInputSeq = latest.ackInputSeq;
+        immediateAuthority.ackInputTicks = latest.meta?.ackInputTicks ?? null;
         decodeEntitySnapshot(raw, immediateAuthority.entity);
       }
     }

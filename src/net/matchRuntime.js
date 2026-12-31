@@ -153,6 +153,7 @@ export class AuthoritativeMatchRuntime {
       metadata,
       input: null,
       lastInputSeq: null,
+      inputTicks: 0,
       lastInputEnvelopeSeq: null,
       lastRecvSeq: null,
       sendSeq: 0,
@@ -460,6 +461,7 @@ export class AuthoritativeMatchRuntime {
       throw new ProtocolError('input_too_far_ahead', 'client input tick is too far ahead');
     }
     peer.lastInputSeq = input.inputSeq;
+    peer.inputTicks = 0;
     this.#recordSnapshotAck(peer, input.snapshotAckTick);
     if (input.fire) peer.fireQueued = true;
     peer.actionBitsQueued |= input.actionBits & ~peer.actionBitsHeld;
@@ -557,6 +559,7 @@ export class AuthoritativeMatchRuntime {
             }
             : peer.input;
           inputs.set(peer.entityId, input);
+          peer.inputTicks++;
           peer.fireQueued = false;
           peer.actionBitsQueued = 0;
           if (peer.input?.actionBits) peer.input = { ...peer.input, actionBits: 0 };
@@ -595,9 +598,9 @@ export class AuthoritativeMatchRuntime {
         viewerId: peer.entityId,
         ackInputSeq: peer.lastInputSeq == null ? null : peer.lastInputSeq,
       });
-      if (this.roomController) {
-        snapshot.meta = { ...(snapshot.meta || {}), roomRound: this.roomRound };
-      }
+      // For how long the tank has followed the newest input, so that its player can predict from the right moment.
+      snapshot.meta = { ...(snapshot.meta || {}), ackInputTicks: peer.inputTicks };
+      if (this.roomController) snapshot.meta.roomRound = this.roomRound;
       // One-shot combat and lifecycle events must never ride the replaceable
       // snapshot lane. WebRTC state packets are intentionally unordered,
       // non-retransmitted, and coalesced under backpressure; keeping events
@@ -841,9 +844,11 @@ export class MatchClientRuntime {
               this.rttJitterMs += (variation - this.rttJitterMs) * 0.2;
             }
             this.lastRttSampleMs = rtt;
-            this.rttMs = this.rttMs == null ? rtt : this.rttMs + (rtt - this.rttMs) * 0.2;
+            // The first answers wait while the battle loads. Start again from the first quick one.
+            const startsAgain = this.rttMs == null || rtt < this.rttMs * 0.6;
+            this.rttMs = startsAgain ? rtt : this.rttMs + (rtt - this.rttMs) * 0.2;
             const sample = server - (sent + now) * 0.5;
-            this.serverOffsetMs += (sample - this.serverOffsetMs) * 0.15;
+            this.serverOffsetMs += (sample - this.serverOffsetMs) * (startsAgain ? 1 : 0.15);
           }
           break;
         }
