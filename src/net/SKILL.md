@@ -20,6 +20,8 @@ public battles without importing Three.js rendering or DOM state.
   explicit snapshot acknowledgements, per-peer deltas, and periodic keyframes.
 - `loopbackTransport.js` and `roomTransport.js` implement the same bounded
   transport contract. The second one uses a Devs Listened room.
+- `matchServer.js` runs the lobby and the battle on a match server, where no
+  player is the host. `npm run build:match-server` puts it in one file.
 - `localSession.js` proves solo play traverses the real host/client path.
 - `privateRoomSession.js` owns both sides of a room, and lets players enter
   during a battle; `privateMatchHandoff.js` deterministically fills open team

@@ -432,3 +432,6 @@ export function serializeLobby(lobby) {
     players: [...lobby.players.values()].map((player) => ({ ...player })),
   };
 }
+
+/** Whether this player chooses the battlefield and starts the battle. */
+export function leadsLobby(state, playerId) { return !!state && state.hostId === playerId; }

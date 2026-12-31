@@ -94,6 +94,7 @@ import {
   resetTankPresentationPose,
   sampleTankPresentationPose,
 } from './game/presentationPose.js';
+import { leadsLobby } from './net/lobby.js';
 import { PLAYER_ACTION_BITS } from './net/protocol.js';
 import { encodeAimIntent } from './net/aimIntent.js';
 import { mobileAutoAimCenter, pickMobileAutoAimTarget } from './game/mobileAutoAim.js';
@@ -3679,7 +3680,8 @@ bus.on('ui:roomReady', ({ ready } = {}) => {
 });
 
 function startActiveRoomRound() {
-  if (networkMatch?.role !== 'host' || activeNetworkRoom?.phase !== 'waiting') return false;
+  if (!networkMatch || !leadsLobby(activeNetworkRoom, networkMatch.playerId) ||
+      activeNetworkRoom.phase !== 'waiting') return false;
   const words = new Uint32Array(1);
   if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(words);
   else words[0] = (Date.now() ^ Math.floor(performance.now() * 1000)) >>> 0;

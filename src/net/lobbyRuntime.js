@@ -53,7 +53,7 @@ export class LobbyHostRuntime {
     if (this.closed) throw new Error('lobby runtime is closed');
     const id = String(peerId || '');
     if (!id || this.peers.has(id)) throw new Error('invalid or duplicate lobby peer');
-    if (id !== this.lobby.hostId && !this.lobby.players.has(id)) {
+    if (!this.lobby.players.has(id)) {
       addLobbyPlayer(this.lobby, { ...player, id });
     }
     const peer = {

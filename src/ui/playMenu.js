@@ -8,7 +8,7 @@
 import {
   MAX_ROOM_PLAYERS, PrivateRoomClientSession, PrivateRoomHostSession, onLobbyOpened,
 } from '../net/privateRoomSession.js';
-import { serializeLobby } from '../net/lobby.js';
+import { leadsLobby, serializeLobby } from '../net/lobby.js';
 import { normalizePlayerName } from '../net/playerNames.js';
 import { ROOM_CODE_LENGTH, normalizeRoomCode } from '../net/protocol.js';
 import { ensureFonts, FONT_STACK, FONT_COND } from './fonts.js';
@@ -660,8 +660,9 @@ export function createPlayMenu({
     battlefieldArt.style.backgroundImage = randomBattlefield
       ? 'none'
       : `url("${selectedMap.thumb.replace(/"/g, '%22')}")`;
-    battlefieldRole.textContent = role === 'host' ? 'Host selectable' : 'Selected by host';
-    battlefieldCard.classList.toggle('guest', role !== 'host');
+    const leads = leadsLobby(next, ownId());
+    battlefieldRole.textContent = leads ? 'Host selectable' : 'Selected by host';
+    battlefieldCard.classList.toggle('guest', !leads);
     sizeSelect.value = String(next.teamSize || 1);
     createSizeSelect.value = sizeSelect.value;
     const me = next.players.find((player) => player.id === ownId());
@@ -681,14 +682,14 @@ export function createPlayMenu({
       readyBtn.removeAttribute('aria-pressed');
     }
     teamSelect.disabled = next.phase !== 'waiting' || !!me?.ready;
-    mapSelect.disabled = role !== 'host' || next.phase !== 'waiting';
-    sizeSelect.disabled = role !== 'host' || next.phase !== 'waiting';
-    startBtn.style.display = role === 'host' ? '' : 'none';
+    mapSelect.disabled = !leads || next.phase !== 'waiting';
+    sizeSelect.disabled = !leads || next.phase !== 'waiting';
+    startBtn.style.display = leads ? '' : 'none';
     const activePlayers = next.players.filter((player) => player.team !== 'spectator');
     // In a public battle nobody waits for strangers who walked away.
     const everyoneReady = activePlayers.length > 0 && activePlayers.every((player) =>
       player.specId && (player.ready || (next.mode === 'public' && !player.isHost)));
-    const canStart = role === 'host' && next.phase === 'waiting' && everyoneReady;
+    const canStart = leads && next.phase === 'waiting' && everyoneReady;
     startBtn.disabled = !canStart;
     startBtn.classList.toggle('can-start', canStart);
     playersEl.textContent = '';
@@ -737,7 +738,7 @@ export function createPlayMenu({
       ready.className = player.ready || player.team === 'spectator' ? 'ready' : 'wait';
       ready.textContent = player.team === 'spectator' ? 'WATCHING' : player.ready ? 'READY' : 'NOT READY';
       row.append(host, playerName, vehicle, team, ready);
-      if (role === 'host' && !isMe && devsRoom) {
+      if (devsRoom?.isHost && !isMe) {
         const kick = document.createElement('button');
         kick.type = 'button';
         kick.className = 'kick';
@@ -795,6 +796,10 @@ export function createPlayMenu({
       room: devsRoom,
       mode,
       selection,
+      lobby: {
+        mapId: before?.mapId || selection.mapId,
+        teamSize: before?.teamSize || teamSize || Number(createSizeSelect.value),
+      },
       onWait: () => setStatus('This battle is almost over. You play in the next one.'),
       onEnter: (entry) => { if (session === own) beginNetworkHandoff(entry.lobby, 'client', entry); },
     });
@@ -1074,7 +1079,7 @@ export function createPlayMenu({
     }
     command({ type: 'select_equipment', equipment: selection.equipment });
     if (me.camo !== selection.camo) command({ type: 'select_camo', camo: selection.camo });
-    if (role === 'host' && selection.mapId && state.mapId !== selection.mapId) {
+    if (leadsLobby(state, ownId()) && selection.mapId && state.mapId !== selection.mapId) {
       command({ type: 'set_map', mapId: selection.mapId });
     }
     return true;
