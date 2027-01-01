@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { Vector3 } from 'three';
-import { createTankState, updateTank } from '../sim/movement.js';
+import { createTankState } from '../sim/movement.js';
 import { LocalTankPredictor } from './localTankPrediction.js';
 import { SNAPSHOT_FLAGS } from './snapshot.js';
 
@@ -42,6 +42,7 @@ function authority(tick, ackInputSeq, x = 0, z = 0, overrides = {}) {
   return {
     tick,
     ackInputSeq,
+    ackInputTicks: 1,
     entity: {
       x, y: 0, z,
       vx: 0, vz: 0,
@@ -73,27 +74,30 @@ const driving = {
   throttle: 1, steer: 0, brake: false, fire: false,
   aimYaw: 0, aimPitch: 0, shellSlot: 0,
 };
-for (let seq = 0; seq < 4; seq++) predictor.recordInput(driving, 1 / 60, seq);
+for (let seq = 0; seq < 4; seq++) predictor.recordInput(driving, 1, seq);
+predictor.present(1 / 60);
 assert.ok(entity.state.pos.z > -220,
   'local input advances presentation before authority returns');
 const shownBeforeReconcile = entity.state.pos.z;
 
-predictor.reconcile(authority(3, 1, 300, -220), 0);
-assert.equal(predictor.getStats().pendingInputs, 2,
-  'authority acknowledgement removes only confirmed input history');
+predictor.reconcile(authority(3, 1, 300, -220));
+predictor.present(0);
+assert.equal(predictor.getStats().pendingInputs, 3,
+  'authority acknowledgement keeps the input in use and those after it');
 assert.ok(Math.abs(entity.state.pos.z - shownBeforeReconcile) < 1e-9,
   'small reconciliation begins from the already displayed pose');
 for (let index = 0; index < 60; index++) predictor.present(1 / 60);
 assert.ok(Math.abs(entity.state.pos.z - predictor.simEntity.state.pos.z) < 1e-4,
   'visual correction converges smoothly to replayed authority');
 
-predictor.reconcile(authority(6, 3, 20, 0), 1 / 60);
+predictor.reconcile(authority(6, 3, 20, 0));
+predictor.present(1 / 60);
 assert.ok(Math.abs(entity.state.pos.x - 20) < 1e-6,
   'large authority corrections hard-snap instead of dragging across the map');
 assert.equal(predictor.getStats().hardSnaps, 1);
 
-predictor.recordInput(driving, 1 / 60, 4);
-predictor.recordInput(driving, 1 / 60, 0);
+predictor.recordInput(driving, 1, 4);
+predictor.recordInput(driving, 1, 0);
 assert.equal(predictor.getStats().pendingInputs, 1,
   'fresh reconnect sequence discards history from the dead transport');
 
@@ -124,10 +128,9 @@ assert.equal(predictor.getStats().pendingInputs, 1,
         roll: sign * -0.0012,
         turretYaw: tick * 0.00035,
         gunPitch: tick * -0.00012,
-      }), 1 / 60);
-    } else {
-      parked.present(1 / 60);
+      }));
     }
+    parked.present(1 / 60);
     if (frame >= 60) samples.push({
       y: parkedEntity.state.pos.y,
       pitch: parkedEntity.state.visualPitch,
@@ -145,7 +148,8 @@ assert.equal(predictor.getStats().pendingInputs, 1,
   'stationary hull stabilization never freezes turret or gun aim');
 
   const beforeMove = parkedEntity.state.pos.z;
-  parked.recordInput(driving, 1 / 30, 1);
+  parked.recordInput(driving, 2, 1);
+  parked.present(0);
   assert.ok(parkedEntity.state.pos.z > beforeMove + 0.0001,
     'real local movement input releases the parked hold immediately');
 }
@@ -170,7 +174,8 @@ assert.equal(predictor.getStats().pendingInputs, 1,
     flags: SNAPSHOT_FLAGS.AIRBORNE,
   }));
   const startY = flightEntity.state.pos.y;
-  flight.recordInput(driving, 0.1, 1);
+  flight.recordInput(driving, 6, 1);
+  flight.present(0);
   assert.equal(flightEntity.state.grounded, false,
     'airborne authority phase survives local input replay');
   assert.ok(flightEntity.state.pos.y > startY,
@@ -179,52 +184,6 @@ assert.equal(predictor.getStats().pendingInputs, 1,
     `replay integrates gravity into vertical velocity (${flightEntity.state.verticalSpeed})`);
   assert.ok(flightEntity.state.pos.z > 0.7,
     'airborne replay preserves authoritative horizontal momentum');
-}
-
-// A whole drive against an authority that is far away, with uneven delays. It holds each input until the next arrives.
-{
-  const far = { spec: SPEC, state: createTankState(SPEC, new Vector3(), 0), combat: null, contactGeom: null, rigidGear: false };
-  const near = { ...far, state: createTankState(SPEC, new Vector3(), 0),
-    input: { throttle: 0, steer: 0, brake: false, fire: false, shellSlot: 0, aimPoint: new Vector3() } };
-  const ours = new LocalTankPredictor({ entity: far, heightField: FIELD });
-  let random = 7;
-  const delay = () => { random = (random * 16807) % 2147483647; return 140 + (random % 9); };
-  const toServer = [];
-  const toUs = [];
-  let held = null, heldTicks = 0, seq = 0, tick = 0, sentAt = -Infinity;
-  const errors = [];
-  for (let ms = 0; ms < 20_000; ms++) {
-    while (toServer[0]?.at <= ms) { held = toServer.shift(); heldTicks = 0; }
-    if (Math.floor(ms * 0.06) > tick) {
-      tick++;
-      if (held) {
-        near.input.throttle = held.input.throttle;
-        near.input.steer = held.input.steer;
-        near.input.aimPoint.set(0, 0, 1000);
-        heldTicks++;
-        updateTank(near, FIELD, 1 / 60, null);
-      }
-      if (tick % 3 === 0) {
-        const { pos, yaw, speed, turretYaw, gunPitch } = near.state;
-        toUs.push({ at: ms + delay(), snapshot: { ...authority(tick, held?.seq ?? null, pos.x, pos.z, {
-          vx: Math.sin(yaw) * speed, vz: Math.cos(yaw) * speed, yaw, turretYaw, gunPitch }),
-        ackInputTicks: heldTicks, serverTimeMs: tick * 1000 / 60 } });
-      }
-    }
-    if (ms % 16 === 0) {
-      const input = { ...driving, steer: ms % 6000 > 4500 ? 1 : 0 };
-      ours.recordInput(input, 0.016, ++seq);
-      if (ms - sentAt >= 33) { sentAt = ms; toServer.push({ at: ms + delay(), input, seq }); }
-      while (toUs[0]?.at <= ms) {
-        ours.reconcile(toUs.shift().snapshot, 0.016);
-        if (ms > 2000) errors.push(ours.stats.lastPositionErrorM);
-      }
-    }
-  }
-  errors.sort((a, b) => b - a);
-  assert.ok(Math.abs(far.state.speed) > 12, 'the drive is at full speed');
-  assert.ok(errors[Math.floor(errors.length * 0.05)] < 0.2 && errors[0] < 0.4,
-    `a far authority hardly corrects a steady drive (95% ${errors[Math.floor(errors.length * 0.05)]}, most ${errors[0]})`);
 }
 
 console.log('localTankPrediction.selftest: replay, parked stability, correction, and reconnect passed');

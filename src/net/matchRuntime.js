@@ -11,6 +11,7 @@ import {
   normalizeRoomChatText,
   validateEnvelope,
 } from './protocol.js';
+import { INPUT_TICK_S, InputClock, InputQueue } from './inputClock.js';
 import { SnapshotAssembler, SnapshotBuffer, createSnapshotDelta } from './snapshot.js';
 
 function validateRate(tickHz, snapshotHz) {
@@ -152,8 +153,8 @@ export class AuthoritativeMatchRuntime {
       transport,
       metadata,
       input: null,
+      inputs: new InputQueue(),
       lastInputSeq: null,
-      inputTicks: 0,
       lastInputEnvelopeSeq: null,
       lastRecvSeq: null,
       sendSeq: 0,
@@ -400,6 +401,7 @@ export class AuthoritativeMatchRuntime {
     peer.ready = false;
     peer.entityId = peer.id;
     peer.input = null;
+    peer.inputs.clear();
     peer.lastInputSeq = null;
     peer.lastInputEnvelopeSeq = null;
     peer.fireQueued = false;
@@ -461,8 +463,13 @@ export class AuthoritativeMatchRuntime {
       throw new ProtocolError('input_too_far_ahead', 'client input tick is too far ahead');
     }
     peer.lastInputSeq = input.inputSeq;
-    peer.inputTicks = 0;
     this.#recordSnapshotAck(peer, input.snapshotAckTick);
+    // Nothing moves yet, so only the newest counts.
+    if (!this.matchStarted) peer.inputs.clear();
+    peer.inputs.push(input, (used) => this.#useInput(peer, used));
+  }
+
+  #useInput(peer, input) {
     if (input.fire) peer.fireQueued = true;
     peer.actionBitsQueued |= input.actionBits & ~peer.actionBitsHeld;
     peer.actionBitsHeld = input.actionBits;
@@ -547,6 +554,7 @@ export class AuthoritativeMatchRuntime {
       if (this.matchStarted) {
         const inputs = new Map();
         for (const peer of this.peers.values()) {
+          peer.inputs.take((used) => this.#useInput(peer, used));
           const needsEdgeMerge = peer.input && (
             (peer.fireQueued && !peer.input.fire) ||
             (peer.actionBitsQueued & ~peer.input.actionBits) !== 0
@@ -559,7 +567,6 @@ export class AuthoritativeMatchRuntime {
             }
             : peer.input;
           inputs.set(peer.entityId, input);
-          peer.inputTicks++;
           peer.fireQueued = false;
           peer.actionBitsQueued = 0;
           if (peer.input?.actionBits) peer.input = { ...peer.input, actionBits: 0 };
@@ -592,14 +599,17 @@ export class AuthoritativeMatchRuntime {
   #broadcastSnapshots() {
     for (const peer of this.peers.values()) {
       if (!peer.welcomed) continue;
+      const { ack } = peer.inputs;
       const snapshot = this.simulation.snapshot({
         tick: this.tick,
         serverTimeMs: this.timeMs,
         viewerId: peer.entityId,
-        ackInputSeq: peer.lastInputSeq == null ? null : peer.lastInputSeq,
+        ackInputSeq: ack ? ack.inputSeq : null,
       });
-      // For how long the tank has followed the newest input, so that its player can predict from the right moment.
-      snapshot.meta = { ...(snapshot.meta || {}), ackInputTicks: peer.inputTicks };
+      // For how long the tank has followed its input, so that its player can predict from the same moment.
+      snapshot.meta = {
+        ...(snapshot.meta || {}), ackInputTicks: ack ? ack.ticks : null, inputSpare: peer.inputs.spareTicks,
+      };
       if (this.roomController) snapshot.meta.roomRound = this.roomRound;
       // One-shot combat and lifecycle events must never ride the replaceable
       // snapshot lane. WebRTC state packets are intentionally unordered,
@@ -684,6 +694,7 @@ export class MatchClientRuntime {
     this.inputPacketsSubmitted = 0;
     this.lastRecvSeq = null;
     this.clientTick = 0;
+    this.inputClock = new InputClock();
     this.lastSnapshotTick = 0;
     this.missingSnapshotBaselines = 0;
     this.snapshotPacketsReceived = 0;
@@ -805,6 +816,7 @@ export class MatchClientRuntime {
           this.snapshotPacketsReceived++;
         }
         this.#acknowledgeInput(message.payload.ackInputSeq);
+        this.inputClock.observe(message.payload.meta?.inputSpare ?? NaN, this.rttMs || 0);
         const snapshot = this.assembler.accept(message.payload);
         if (!snapshot) {
           this.lastSnapshotTick = 0;
@@ -941,6 +953,7 @@ export class MatchClientRuntime {
       inputSeq: submittedInputSeq,
       clientTick,
       snapshotAckTick: this.lastSnapshotTick,
+      viewTick: Math.max(0, Math.round((this.buffer.sampledServerTimeMs ?? 0) / (INPUT_TICK_S * 1000))),
     });
     if (normalized.fire && !this.lastRequestedFire && this.pendingFireAckSeq == null) {
       this.pendingFireAckSeq = submittedInputSeq;
@@ -1031,6 +1044,7 @@ export class MatchClientRuntime {
     this.lastRequestedFire = false;
     this.pendingActionAckSeqs.clear();
     this.readySent = false;
+    this.inputClock.reset();
     return true;
   }
 
@@ -1044,7 +1058,7 @@ export class MatchClientRuntime {
         snapshotAckTick: this.lastSnapshotTick,
       });
     }
-    return this.buffer.sample(nowMs + this.serverOffsetMs);
+    return this.buffer.sample(nowMs + (this.buffer.arrivalOffset(nowMs) ?? this.serverOffsetMs));
   }
 
   onEvent(listener) {
@@ -1110,6 +1124,8 @@ export class MatchClientRuntime {
       pendingEventBatches: this.pendingEventBatches.length,
       inputPacketsSubmitted: this.inputPacketsSubmitted,
       lastAckedInputSeq: this.lastAckedInputSeq,
+      inputOwedTicks: this.inputClock.owedTicks,
+      inputSpareTicks: this.buffer.snapshots.at(-1)?.meta?.inputSpare ?? null,
       inputAckLag: this.lastSubmittedInputSeq == null || this.lastAckedInputSeq == null
         ? null
         : sequenceDistance(this.lastSubmittedInputSeq, this.lastAckedInputSeq),

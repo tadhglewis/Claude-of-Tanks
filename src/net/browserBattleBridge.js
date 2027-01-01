@@ -4,15 +4,15 @@ import { createTankState, shotRecoilScale } from '../sim/movement.js';
 import { getSpec } from '../vehicles/specs.js';
 import { createTank } from '../vehicles/tankFactory.js';
 import { prebakeSharedTextures } from '../vehicles/materials.js';
-import { pushHullFromObstacle } from '../world/collision.js';
+import { INPUT_TICK_S } from './inputClock.js';
 import { LocalTankPredictor } from './localTankPrediction.js';
+import { createPredictedCollision } from './predictedCollision.js';
 import { PresentationEventQueue } from './presentationEventQueue.js';
-import { SNAPSHOT_FLAGS } from './snapshot.js';
+import { SNAPSHOT_FLAGS, decodeEntitySnapshot } from './snapshot.js';
 import { createSpecialActionState } from '../sim/specialActions.js';
 
 const POS_SCALE = 100;
 const VEL_SCALE = 100;
-const MAP_HALF_M = 508;
 // How long a shot that is already shown waits for the authority to confirm it.
 const SHOT_CONFIRM_S = 1.5;
 const _shotDir = new Vector3();
@@ -64,45 +64,30 @@ export function createBrowserBattleBridge({
   let mounted = false;
   let legacyState = null;
   const destructionCause = new Map();
-  const nearbyPredictionObstacles = [];
   let appliedDestructibleRevision = -1;
   // Seconds left for the authority to confirm the shot that is already shown.
   let shownShotS = 0;
 
-  function collidePrediction(entity, pos, _radius, outPush) {
-    outPush.set(0, 0, 0);
-    const safeX = Math.max(-MAP_HALF_M, Math.min(MAP_HALF_M, pos.x));
-    const safeZ = Math.max(-MAP_HALF_M, Math.min(MAP_HALF_M, pos.z));
-    outPush.x = safeX - pos.x;
-    outPush.z = safeZ - pos.z;
-    if (!worldCollision) return outPush.x !== 0 || outPush.z !== 0;
-    const halfL = entity.spec.dims.hullLengthM * 0.5;
-    const halfW = entity.spec.dims.widthM * 0.5;
-    const yaw = entity.state.yaw;
-    const fx = Math.sin(yaw), fz = Math.cos(yaw);
-    const rx = fz, rz = -fx;
-    const broadRadius = Math.hypot(halfL, halfW) + 0.01;
-    const candidates = typeof worldCollision.queryObstacles === 'function'
-      ? worldCollision.queryObstacles(
-        pos.x - broadRadius, pos.z - broadRadius,
-        pos.x + broadRadius, pos.z + broadRadius,
-        nearbyPredictionObstacles,
-      )
-      : (typeof worldCollision.getObstacles === 'function' ? worldCollision.getObstacles() : []);
-    for (const obstacle of candidates) {
-      if (obstacle.crushed || pos.y > obstacle.max[1] + 0.5) continue;
-      // Fast overruns are resolved by authority. Let prediction continue
-      // through crushable dressing instead of visibly stopping at a fence
-      // that the next snapshot is about to destroy.
-      if (obstacle.crushable &&
-          Math.abs(entity.state.speed) > (obstacle.crushMin ?? 2.8)) continue;
-      const closestX = Math.max(obstacle.min[0], Math.min(pos.x, obstacle.max[0]));
-      const closestZ = Math.max(obstacle.min[2], Math.min(pos.z, obstacle.max[2]));
-      const dx = pos.x - closestX, dz = pos.z - closestZ;
-      if (dx * dx + dz * dz >= broadRadius * broadRadius) continue;
-      pushHullFromObstacle(pos, fx, fz, rx, rz, halfL, halfW, obstacle, outPush);
+  const collision = createPredictedCollision({
+    worldCollision,
+    onBreak(obstacle, directionX, directionZ, speedMps) {
+      breakObstacle(obstacle, { directionX, directionZ, speedMps, kind: obstacle.kind || 'tree', cause: 'ram' });
+    },
+  });
+
+  function breakObstacle(obstacle, { directionX, directionZ, speedMps, kind, cause }) {
+    if (!obstacle.crushed) {
+      worldCollision.crushObstacle?.(obstacle, directionX, directionZ, speedMps);
+      obstacle.crushed = true;
     }
-    return outPush.x !== 0 || outPush.z !== 0;
+    bus?.emit('prop:crushed', {
+      kind,
+      speedMps,
+      cause,
+      h: obstacle.max[1] - obstacle.min[1],
+      pos: [(obstacle.min[0] + obstacle.max[0]) * 0.5, obstacle.min[1], (obstacle.min[2] + obstacle.max[2]) * 0.5],
+      dir: [directionX, 0, directionZ],
+    });
   }
 
   function ensureEntity(snapshot) {
@@ -155,7 +140,7 @@ export function createBrowserBattleBridge({
       entity.predictor = new LocalTankPredictor({
         entity,
         heightField: worldCollision.heightField,
-        collide: collidePrediction,
+        collision,
       });
     }
     entities.set(entity.id, entity);
@@ -196,6 +181,14 @@ export function createBrowserBattleBridge({
     }
   }
 
+  /** Where the others are in the newest answer, and not where we show them. */
+  function otherTanks(tanks = []) {
+    return tanks.map((raw) => {
+      const { x, z, vx, vz, yaw } = decodeEntitySnapshot(raw);
+      return { x, z, vx, vz, yaw, dims: getSpec(raw.specId).dims };
+    });
+  }
+
   function updateEntity(entity, snapshot, dt, immediateAuthority = null) {
     entity.networkTeam = snapshot.team;
     if (!spectator && entity.id === id) viewerTeam = snapshot.team;
@@ -234,7 +227,8 @@ export function createBrowserBattleBridge({
       entity._networkDestroyPop = false;
     }
     if (entity.predictor && immediateAuthority) {
-      entity.predictor.reconcile(immediateAuthority, dt, destroyed);
+      entity.predictor.reconcile(immediateAuthority, destroyed, otherTanks(immediateAuthority.tanks));
+      entity.predictor.present(dt);
     } else {
       const dx = snapshot.x - entity._lastX;
       const dz = snapshot.z - entity._lastZ;
@@ -420,28 +414,9 @@ export function createBrowserBattleBridge({
           pos: entity ? [entity.state.pos.x, entity.state.pos.y, entity.state.pos.z] : null,
         });
     } else if (event.type === 'world_prop_destroyed') {
-        const obstacle = worldCollision && typeof worldCollision.getObstacles === 'function'
-          ? worldCollision.getObstacles()[event.obstacleIndex]
-          : null;
-        if (obstacle && !obstacle.crushed && typeof worldCollision.crushObstacle === 'function') {
-          worldCollision.crushObstacle(
-            obstacle,
-            event.directionX,
-            event.directionZ,
-            event.speedMps,
-          );
-        }
-        bus.emit('prop:crushed', {
-          kind: event.kind,
-          speedMps: event.speedMps,
-          cause: event.cause,
-          pos: obstacle ? [
-            (obstacle.min[0] + obstacle.max[0]) * 0.5,
-            obstacle.min[1],
-            (obstacle.min[2] + obstacle.max[2]) * 0.5,
-          ] : null,
-          dir: [event.directionX, 0, event.directionZ],
-        });
+        const obstacle = worldCollision?.getObstacles?.()[event.obstacleIndex];
+        // Ours broke when we drove into it.
+        if (obstacle && !collision.isShown(obstacle)) breakObstacle(obstacle, event);
     } else if (event.type === 'consumable_used' && event.id === id) {
         bus.emit('ui:consumableUsed', {
           slot: event.slot,
@@ -658,12 +633,19 @@ export function createBrowserBattleBridge({
     return true;
   }
 
-  function recordInput(input, dt, inputSeq) {
+  /** An input that our tank follows for some ticks. `alpha` is how far the picture is into the next one. */
+  function recordInput(input, ticks, inputSeq, alpha = 1) {
     if (spectator || snapshotPhase !== 'playing') return false;
     const own = entities.get(id);
     if (!own?.predictor) return false;
-    showOwnShot(own, input, dt);
-    return own.predictor.recordInput(input, dt, inputSeq);
+    showOwnShot(own, input, ticks * INPUT_TICK_S);
+    return own.predictor.recordInput(input, ticks, inputSeq, alpha);
+  }
+
+  /** A picture without a whole tick since the last one. */
+  function setInputAlpha(alpha) {
+    const predictor = entities.get(id)?.predictor;
+    if (predictor) predictor.alpha = alpha;
   }
 
   function getPredictionStats() {
@@ -704,6 +686,7 @@ export function createBrowserBattleBridge({
     apply,
     endDisconnected,
     recordInput,
+    setInputAlpha,
     getPredictionStats,
     getPresentationEventStats: () => presentationEvents.getStats(),
     setPerspective,

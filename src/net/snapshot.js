@@ -297,6 +297,13 @@ export function decodeEntitySnapshot(entity, target = null) {
   return out;
 }
 
+/** Towards `to` within about half a second, and never so fast that what moves seems to jump. */
+function easeTime(from, to, elapsedMs) {
+  const elapsed = Math.max(0, elapsedMs);
+  const most = elapsed * TIME_SLEW;
+  return from + Math.max(-most, Math.min(most, (to - from) * Math.min(1, elapsed / EASE_TIME_MS)));
+}
+
 function shortestAngleDelta(from, to) {
   let delta = to - from;
   while (delta > Math.PI) delta -= Math.PI * 2;
@@ -318,14 +325,24 @@ function hermite(p0, v0, p1, v1, t, durationS) {
   return h00 * p0 + h10 * durationS * v0 + h01 * p1 + h11 * durationS * v1;
 }
 
+/** Further from how the tank really moved, it was held or pushed, and following its speed would overshoot. */
+const MAX_SPEED_MISMATCH_MPS = 1;
+
+/** From one place to the next, at the speeds that the tank had there. */
+function interpolatePath(p0, v0, p1, v1, t, durationS) {
+  const mean = (p1 - p0) / durationS;
+  const isDriven = Math.abs(v0 - mean) <= MAX_SPEED_MISMATCH_MPS && Math.abs(v1 - mean) <= MAX_SPEED_MISMATCH_MPS;
+  return isDriven ? hermite(p0, v0, p1, v1, t, durationS) : p0 + (p1 - p0) * t;
+}
+
 function interpolateEntity(aRaw, bRaw, t, durationS, target = null,
   scratchA = null, scratchB = null) {
   const a = decodeEntitySnapshot(aRaw, scratchA);
   const b = decodeEntitySnapshot(bRaw, scratchB);
   const out = decodeEntitySnapshot(bRaw, target);
-  out.x = hermite(a.x, a.vx, b.x, b.vx, t, durationS);
-  out.y = hermite(a.y, a.vy, b.y, b.vy, t, durationS);
-  out.z = hermite(a.z, a.vz, b.z, b.vz, t, durationS);
+  out.x = interpolatePath(a.x, a.vx, b.x, b.vx, t, durationS);
+  out.y = interpolatePath(a.y, a.vy, b.y, b.vy, t, durationS);
+  out.z = interpolatePath(a.z, a.vz, b.z, b.vz, t, durationS);
   out.vx = a.vx + (b.vx - a.vx) * t;
   out.vy = a.vy + (b.vy - a.vy) * t;
   out.vz = a.vz + (b.vz - a.vz) * t;
@@ -403,6 +420,14 @@ function stabilizeRestPose(entity) {
   return entity;
 }
 
+/** How much faster or slower others may move while their time is put right. */
+const TIME_SLEW = 0.1;
+/** How long a change in time takes to show. */
+const EASE_TIME_MS = 500;
+/** Further off than this is a new connection, or a page that stood still. */
+const MAX_OFFSET_SLEW_MS = 250;
+const OFFSET_WINDOW_MS = 5000;
+
 /**
  * Client-side jitter buffer. It renders slightly behind authority, uses
  * Hermite motion for tracked vehicles, and bounds extrapolation during loss.
@@ -431,6 +456,7 @@ export class SnapshotBuffer {
     this.snapshots = [];
     this.latestTick = -1;
     this.arrivalJitterMs = 0;
+    this.#clearArrivals();
     this.lastArrivalMs = null;
     this.lastServerTimeMs = null;
     this.acceptedSnapshots = 0;
@@ -474,7 +500,38 @@ export class SnapshotBuffer {
     return true;
   }
 
+  #clearArrivals() {
+    this.bestOffsets = [-Infinity, -Infinity];
+    this.offsetWindowAtMs = null;
+    this.shownOffsetMs = null;
+    this.offsetAtMs = null;
+    this.shownDelayMs = null;
+    this.sampledServerTimeMs = null;
+    this.sampledAtMs = null;
+  }
+
+  /**
+   * What to add to our clock for the authority's time in the quickest recent
+   * snapshot. Measured from arrivals, so that the delay below only has to
+   * cover how uneven the connection is, and not how far away the authority is.
+   */
+  arrivalOffset(nowMs) {
+    const best = Math.max(...this.bestOffsets);
+    if (!Number.isFinite(best)) return null;
+    const far = this.shownOffsetMs == null || Math.abs(best - this.shownOffsetMs) > MAX_OFFSET_SLEW_MS;
+    this.shownOffsetMs = far ? best : easeTime(this.shownOffsetMs, best, nowMs - (this.offsetAtMs ?? nowMs));
+    this.offsetAtMs = nowMs;
+    return this.shownOffsetMs;
+  }
+
   #observeArrival(serverTimeMs, receivedAtMs) {
+    if (Number.isFinite(receivedAtMs)) {
+      if (this.offsetWindowAtMs == null || receivedAtMs - this.offsetWindowAtMs > OFFSET_WINDOW_MS) {
+        this.offsetWindowAtMs = receivedAtMs;
+        this.bestOffsets = [-Infinity, this.bestOffsets[0]];
+      }
+      this.bestOffsets[0] = Math.max(this.bestOffsets[0], serverTimeMs - receivedAtMs);
+    }
     if (!this.adaptiveDelay || !Number.isFinite(receivedAtMs)) return;
     if (this.lastArrivalMs != null && receivedAtMs >= this.lastArrivalMs &&
         serverTimeMs > this.lastServerTimeMs) {
@@ -493,8 +550,10 @@ export class SnapshotBuffer {
       const delayAlpha = this.targetInterpolationDelayMs > this.interpolationDelayMs
         ? 0.5
         : 0.03;
-      this.interpolationDelayMs +=
-        (this.targetInterpolationDelayMs - this.interpolationDelayMs) * delayAlpha;
+      // Others would jump if their time did. A few percent faster or slower doesn't show.
+      const most = arrivalSpacing * TIME_SLEW;
+      this.interpolationDelayMs += Math.max(-most, Math.min(most,
+        (this.targetInterpolationDelayMs - this.interpolationDelayMs) * delayAlpha));
     }
     this.lastArrivalMs = receivedAtMs;
     this.lastServerTimeMs = serverTimeMs;
@@ -506,6 +565,7 @@ export class SnapshotBuffer {
     this.interpolationDelayMs = this.baseInterpolationDelayMs;
     this.targetInterpolationDelayMs = this.baseInterpolationDelayMs;
     this.arrivalJitterMs = 0;
+    this.#clearArrivals();
     this.lastArrivalMs = null;
     this.lastServerTimeMs = null;
     this.sampleEntities.clear();
@@ -537,7 +597,12 @@ export class SnapshotBuffer {
   sample(localServerTimeMs) {
     if (!this.snapshots.length) return null;
     this.sampleCount++;
-    const renderTime = localServerTimeMs - this.interpolationDelayMs;
+    // Snapshots come less often than pictures, so the delay changes a bit in each picture instead.
+    this.shownDelayMs = this.shownDelayMs == null ? this.interpolationDelayMs
+      : easeTime(this.shownDelayMs, this.interpolationDelayMs, localServerTimeMs - this.sampledAtMs);
+    this.sampledAtMs = localServerTimeMs;
+    const renderTime = localServerTimeMs - this.shownDelayMs;
+    this.sampledServerTimeMs = renderTime;
     let older = null;
     let newer = null;
     for (const snapshot of this.snapshots) {
@@ -600,6 +665,9 @@ export class SnapshotBuffer {
         immediateAuthority.serverTimeMs = latest.serverTimeMs;
         immediateAuthority.ackInputSeq = latest.ackInputSeq;
         immediateAuthority.ackInputTicks = latest.meta?.ackInputTicks ?? null;
+        immediateAuthority.destroyedObstacleIndices = latest.meta?.destroyedObstacleIndices ?? null;
+        immediateAuthority.motion = latest.meta?.motion ?? null;
+        immediateAuthority.tanks = latest.entities.filter((entity) => entity !== raw);
         decodeEntitySnapshot(raw, immediateAuthority.entity);
       }
     }

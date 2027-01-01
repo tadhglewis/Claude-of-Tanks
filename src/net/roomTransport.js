@@ -10,10 +10,11 @@ import { snapshotWireCodec } from './snapshotWireCodec.js';
 
 const CONTROL = 'tank';
 const STATE = 'tank-state';
-// The rooms take about 120 messages a second from one player. Input is held
-// state, and shots and actions repeat until they are acknowledged.
+// The rooms take about 120 messages a second from one player, so inputs travel
+// together. Each one counts: the authority follows all of them in order.
 const INPUT_INTERVAL_MS = 1000 / 30;
 const MAX_WAITING = 512;
+const MAX_TOGETHER = 16;
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -47,9 +48,11 @@ export class RoomWire {
     if (!Array.isArray(data) || !from) return;
     const link = this.links.get(from.id);
     if (!link || link.connection !== data[0]) return;
-    let message;
-    try { message = decode(data[1]); } catch (_) { return; }
-    link.receive(message);
+    for (const value of data.slice(1, 1 + MAX_TOGETHER)) {
+      let message;
+      try { message = decode(value); } catch (_) { return; }
+      link.receive(message);
+    }
   }
 
   /** Talk to one player. A second call for the same player replaces the first. */
@@ -62,22 +65,23 @@ export class RoomWire {
     const waiting = [];
     let closedReason = null;
     let inputTimer = null;
-    let pendingInput = null;
+    let pendingInputs = [];
     let inputSentAt = -Infinity;
-    const stats = { sent: 0, received: 0, stateSent: 0, stateDropped: 0, inputSent: 0, inputCoalesced: 0 };
+    const stats = { sent: 0, received: 0, stateSent: 0, stateDropped: 0, inputSent: 0, inputBatches: 0 };
     const isAway = () => !this.online || !!room.find(id)?.away;
     const assertOpen = () => { if (closedReason != null) throw new TransportClosedError(); };
-    const sendReplaceable = (message) => room.send(
-      STATE, [connection, decoder.decode(snapshotWireCodec.encode(message))], id);
+    const sendReplaceable = (...messages) => room.send(
+      STATE, [connection, ...messages.map((message) => decoder.decode(snapshotWireCodec.encode(message)))], id);
     const flushInput = () => {
       inputTimer = null;
-      if (!pendingInput || closedReason != null) return;
-      const message = pendingInput;
-      pendingInput = null;
+      if (!pendingInputs.length || closedReason != null) return;
+      const messages = pendingInputs;
+      pendingInputs = [];
       if (isAway()) return;
       inputSentAt = performance.now();
-      stats.inputSent++;
-      sendReplaceable(message);
+      stats.inputSent += messages.length;
+      stats.inputBatches++;
+      sendReplaceable(...messages);
     };
 
     const link = {
@@ -105,9 +109,9 @@ export class RoomWire {
       },
       sendInput(message) {
         assertOpen();
-        if (pendingInput) stats.inputCoalesced++;
-        pendingInput = message;
-        if (inputTimer == null) {
+        pendingInputs.push(message);
+        if (pendingInputs.length >= MAX_TOGETHER) { clearTimeout(inputTimer); flushInput(); }
+        else if (inputTimer == null) {
           const wait = INPUT_INTERVAL_MS - (performance.now() - inputSentAt);
           if (wait <= 0) flushInput();
           else inputTimer = setTimeout(flushInput, wait);

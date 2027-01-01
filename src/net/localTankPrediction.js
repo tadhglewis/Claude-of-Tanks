@@ -1,5 +1,6 @@
 import { Vector3 } from 'three';
 import { SIM_DT, createTankState, updateTank } from '../sim/movement.js';
+import { restoreMotion } from '../sim/motionState.js';
 import { isSequenceNewer } from './protocol.js';
 import { decodeAimIntent } from './aimIntent.js';
 import { SNAPSHOT_FLAGS } from './snapshot.js';
@@ -11,12 +12,10 @@ const REST_HORIZONTAL_DEADZONE_M = 0.03;
 const REST_VERTICAL_DEADZONE_M = 0.025;
 const REST_HULL_ANGLE_DEADZONE_RAD = 0.0035;
 const MAX_INPUT_HISTORY = 240;
-// How fast the measured distance between the two clocks follows a new sample, and when it starts again.
-const CLOCK_ALPHA = 0.1;
-const CLOCK_RESET_S = 0.1;
 const CORRECTION_KEYS = Object.freeze([
   'x', 'y', 'z', 'yaw', 'pitch', 'roll', 'turretYaw', 'gunPitch',
 ]);
+const POSITION_KEYS = Object.freeze(['x', 'y', 'z']);
 const HULL_CORRECTION_KEYS = Object.freeze(['x', 'y', 'z', 'yaw', 'pitch', 'roll']);
 const AIM_CORRECTION_KEYS = Object.freeze(['turretYaw', 'gunPitch']);
 
@@ -51,7 +50,8 @@ function canHoldRestingHull(old, predicted, snapshot, motionIntent) {
       REST_HULL_ANGLE_DEADZONE_RAD;
 }
 
-function applyAuthority(state, snapshot) {
+function applyAuthority(state, snapshot, motion) {
+  if (restoreMotion(state, motion)) return;
   state.pos.set(snapshot.x, snapshot.y, snapshot.z);
   state.yaw = snapshot.yaw;
   state.speed = signedSpeed(snapshot);
@@ -82,34 +82,45 @@ function applyInput(entity, input) {
   decodeAimIntent(input, entity.state.pos, entity.input.aimPoint);
 }
 
-function advance(entity, input, elapsedS, heightField, collide) {
+/** One tick, like the authority's. */
+function step(entity, input, heightField, collision) {
   applyInput(entity, input);
-  let remaining = Math.max(0, Math.min(Number(elapsedS) || 0, 0.1));
-  while (remaining > 1e-8) {
-    const dt = Math.min(SIM_DT, remaining);
-    updateTank(entity, heightField, dt,
-      collide ? (pos, radius, out) => collide(entity, pos, radius, out) : null);
-    remaining -= dt;
-  }
+  updateTank(entity, heightField, SIM_DT,
+    collision ? (pos, radius, out) => collision.collide(entity, pos, radius, out) : null);
+  collision?.finish(entity);
 }
 
-function copyPresentation(target, source, correction) {
-  target.pos.set(
-    source.pos.x + correction.x,
-    source.pos.y + correction.y,
-    source.pos.z + correction.z,
-  );
-  target.yaw = wrapAngle(source.yaw + correction.yaw);
+function poseOf(state) {
+  return {
+    x: state.pos.x, y: state.pos.y, z: state.pos.z,
+    yaw: state.yaw, pitch: state.visualPitch, roll: state.visualRoll,
+    turretYaw: state.turretYaw, gunPitch: state.gunPitch,
+  };
+}
+
+/** The picture comes between two ticks. */
+function between(from, to, alpha) {
+  const pose = {};
+  for (const key of CORRECTION_KEYS) {
+    pose[key] = POSITION_KEYS.includes(key) ? from[key] + (to[key] - from[key]) * alpha
+      : from[key] + wrapAngle(to[key] - from[key]) * alpha;
+  }
+  return pose;
+}
+
+function copyPresentation(target, source, pose, correction) {
+  target.pos.set(pose.x + correction.x, pose.y + correction.y, pose.z + correction.z);
+  target.yaw = wrapAngle(pose.yaw + correction.yaw);
   target.speed = source.speed;
   target.verticalSpeed = source.verticalSpeed;
   target.grounded = source.grounded;
   target.landingImpactMps = source.landingImpactMps;
   target.slopeBlocked = source.slopeBlocked;
   target.yawRate = source.yawRate;
-  target.visualPitch = source.visualPitch + correction.pitch;
-  target.visualRoll = source.visualRoll + correction.roll;
-  target.turretYaw = wrapAngle(source.turretYaw + correction.turretYaw);
-  target.gunPitch = source.gunPitch + correction.gunPitch;
+  target.visualPitch = pose.pitch + correction.pitch;
+  target.visualRoll = pose.roll + correction.roll;
+  target.turretYaw = wrapAngle(pose.turretYaw + correction.turretYaw);
+  target.gunPitch = pose.gunPitch + correction.gunPitch;
   target.turretYawRate = source.turretYawRate;
   target.bloomF = source.bloomF;
   target.atGunLimit = source.atGunLimit;
@@ -129,7 +140,7 @@ export class LocalTankPredictor {
   constructor({
     entity,
     heightField,
-    collide = null,
+    collision = null,
     hardSnapDistanceM = DEFAULT_HARD_SNAP_M,
     correctionTauS = DEFAULT_CORRECTION_TAU_S,
   } = {}) {
@@ -139,7 +150,7 @@ export class LocalTankPredictor {
     }
     this.entity = entity;
     this.heightField = heightField;
-    this.collide = collide;
+    this.collision = collision;
     this.hardSnapDistanceM = hardSnapDistanceM;
     this.correctionTauS = correctionTauS;
     const source = entity.state;
@@ -148,8 +159,9 @@ export class LocalTankPredictor {
       spec: entity.spec,
       state,
       combat: entity.combat || null,
-      contactGeom: entity.contactGeom || null,
-      rigidGear: !!entity.rigidGear,
+      // The authority has no model to measure, and goes by the spec.
+      contactGeom: null,
+      rigidGear: false,
       input: {
         throttle: 0,
         steer: 0,
@@ -160,9 +172,10 @@ export class LocalTankPredictor {
       },
     };
     this.history = [];
-    // Time in inputs, and how far the authority's clock is ahead of it.
-    this.inputClockS = 0;
-    this.clockDeltaS = null;
+    this.ticks = 0;
+    /** Where the tank was one tick before, and how far the picture is from there to now. */
+    this.before = poseOf(state);
+    this.alpha = 1;
     this.initialized = false;
     this.lastRecordedSeq = null;
     this.lastAuthorityTick = -1;
@@ -182,7 +195,16 @@ export class LocalTankPredictor {
     };
   }
 
-  recordInput(input, elapsedS, inputSeq) {
+  #step(input, tick, live = false) {
+    this.before = poseOf(this.simEntity.state);
+    this.collision?.step(tick, live);
+    step(this.simEntity, input, this.heightField, this.collision);
+  }
+
+  #pose() { return between(this.before, poseOf(this.simEntity.state), this.alpha); }
+
+  /** Follow an input for its ticks, at once. `alpha` is how far the picture is into the next tick. */
+  recordInput(input, ticks, inputSeq, alpha = 1) {
     if (!input || !Number.isSafeInteger(inputSeq) || inputSeq < 0) return false;
     if (this.lastRecordedSeq != null) {
       if (inputSeq === this.lastRecordedSeq) return false;
@@ -191,26 +213,31 @@ export class LocalTankPredictor {
         // belong to the dead transport and must not be replayed into the new
         // authority stream.
         this.history.length = 0;
-        this.clockDeltaS = null;
       }
     }
     this.lastRecordedSeq = inputSeq;
     this.motionIntent = hasDriveIntent(input);
     if (this.motionIntent) this.holdRestingHull = false;
-    const startS = this.inputClockS;
-    this.inputClockS += elapsedS;
-    this.history.push({ input: { ...input }, elapsedS, startS, inputSeq });
+    const fromTick = this.ticks;
+    this.ticks += ticks;
+    this.history.push({ input: { ...input }, ticks, fromTick, inputSeq });
     if (this.history.length > MAX_INPUT_HISTORY) {
       this.history.shift();
       this.stats.droppedHistory++;
     }
-    advance(this.simEntity, input, elapsedS, this.heightField, this.collide);
-    this.present(elapsedS);
+    for (let tick = fromTick; tick < this.ticks; tick++) this.#step(input, tick, true);
+    this.alpha = alpha;
     return true;
   }
 
-  reconcile({ tick, ackInputSeq = null, ackInputTicks = null, serverTimeMs = 0, entity: snapshot } = {}, elapsedS = 0,
-    destroyed = false) {
+  /**
+   * Start again from what the authority says, and follow what it hasn't used
+   * yet. `ackInputTicks` is for how many ticks it followed the input
+   * `ackInputSeq`, with the ticks for which ours came too late.
+   */
+  reconcile({
+    tick, ackInputSeq = null, ackInputTicks = null, destroyedObstacleIndices = null, motion = null, entity: snapshot,
+  } = {}, destroyed = false, tanks = []) {
     if (!snapshot || !Number.isSafeInteger(tick) || tick <= this.lastAuthorityTick) return false;
     this.lastAuthorityTick = tick;
     // Roster visuals are created at a harmless staging origin while the load
@@ -220,41 +247,31 @@ export class LocalTankPredictor {
     if (!this.initialized) {
       this.initialized = true;
       this.holdRestingHull = false;
-      applyAuthority(this.simEntity.state, snapshot);
+      applyAuthority(this.simEntity.state, snapshot, motion);
+      this.before = poseOf(this.simEntity.state);
       for (const key of CORRECTION_KEYS) this.correction[key] = 0;
-      copyPresentation(this.entity.state, this.simEntity.state, this.correction);
+      this.present();
       return true;
     }
-    const shown = this.entity.state;
-    const old = {
-      x: shown.pos.x, y: shown.pos.y, z: shown.pos.z,
-      yaw: shown.yaw, pitch: shown.visualPitch, roll: shown.visualRoll,
-      turretYaw: shown.turretYaw, gunPitch: shown.gunPitch,
-    };
-    const isTimed = Number.isSafeInteger(ackInputTicks);
-    if (Number.isSafeInteger(ackInputSeq) && ackInputSeq >= 0) {
-      let writeIndex = 0;
-      for (const frame of this.history) {
-        if (isSequenceNewer(frame.inputSeq, ackInputSeq) || (isTimed && frame.inputSeq === ackInputSeq)) {
-          this.history[writeIndex++] = frame;
-        }
-      }
-      this.history.length = writeIndex;
+    const old = this.#pose();
+    this.collision?.start({ destroyedObstacleIndices, tanks });
+    applyAuthority(this.simEntity.state, snapshot, motion);
+    this.before = poseOf(this.simEntity.state);
+    let usedTicks = 0;
+    if (ackInputSeq != null) {
+      this.history = this.history.filter(({ inputSeq }) =>
+        inputSeq === ackInputSeq || isSequenceNewer(inputSeq, ackInputSeq));
+      usedTicks = ackInputTicks || 0;
     }
-    applyAuthority(this.simEntity.state, snapshot);
-    const fromS = isTimed ? this.authorityTime(ackInputSeq, ackInputTicks, serverTimeMs / 1000) : -Infinity;
     for (const frame of this.history) {
-      const leftS = Math.min(frame.elapsedS, frame.startS + frame.elapsedS - fromS);
-      if (leftS <= 0) continue;
-      advance(this.simEntity, frame.input, leftS, this.heightField, this.collide);
-      this.stats.replayedInputs++;
+      const skipped = Math.min(frame.ticks, usedTicks);
+      usedTicks -= skipped;
+      for (let index = skipped; index < frame.ticks; index++) this.#step(frame.input, frame.fromTick + index);
+      if (skipped < frame.ticks) this.stats.replayedInputs++;
     }
     const predicted = this.simEntity.state;
-    const positionError = Math.hypot(
-      old.x - predicted.pos.x,
-      old.y - predicted.pos.y,
-      old.z - predicted.pos.z,
-    );
+    const now = this.#pose();
+    const positionError = Math.hypot(old.x - now.x, old.y - now.y, old.z - now.z);
     this.stats.reconciliations++;
     this.stats.lastPositionErrorM = positionError;
     this.stats.maxPositionErrorM = Math.max(this.stats.maxPositionErrorM, positionError);
@@ -262,43 +279,22 @@ export class LocalTankPredictor {
       for (const key of CORRECTION_KEYS) this.correction[key] = 0;
       this.holdRestingHull = false;
       this.stats.hardSnaps++;
-    } else {
-      this.correction.x = old.x - predicted.pos.x;
-      this.correction.y = old.y - predicted.pos.y;
-      this.correction.z = old.z - predicted.pos.z;
-      this.correction.yaw = wrapAngle(old.yaw - predicted.yaw);
-      this.correction.pitch = wrapAngle(old.pitch - predicted.visualPitch);
-      this.correction.roll = wrapAngle(old.roll - predicted.visualRoll);
-      this.correction.turretYaw = wrapAngle(old.turretYaw - predicted.turretYaw);
-      this.correction.gunPitch = wrapAngle(old.gunPitch - predicted.gunPitch);
-      this.holdRestingHull = canHoldRestingHull(
-        old,
-        predicted,
-        snapshot,
-        this.motionIntent || this.history.some((frame) => hasDriveIntent(frame.input)),
-      );
-      if (this.holdRestingHull) this.stats.restingHullHolds++;
+      return true;
     }
-    this.present(elapsedS);
+    for (const key of CORRECTION_KEYS) {
+      const off = old[key] - now[key];
+      const sum = this.correction[key] + (POSITION_KEYS.includes(key) ? off : wrapAngle(off));
+      this.correction[key] = POSITION_KEYS.includes(key) ? sum : wrapAngle(sum);
+    }
+    const shown = {};
+    for (const key of CORRECTION_KEYS) shown[key] = now[key] + this.correction[key];
+    this.holdRestingHull = canHoldRestingHull(shown, predicted, snapshot,
+      this.motionIntent || this.history.some((frame) => hasDriveIntent(frame.input)));
+    if (this.holdRestingHull) this.stats.restingHullHolds++;
     return true;
   }
 
-  /**
-   * How far the authority's pose is on our own input clock. It holds an input
-   * until the next one arrives, which is anything from no tick to three. So
-   * counting whole inputs is wrong by up to half a metre at full speed, and
-   * differently each time. The distance between the clocks hardly changes.
-   */
-  authorityTime(ackInputSeq, ackInputTicks, serverS) {
-    const frame = this.history[0];
-    if (frame?.inputSeq === ackInputSeq) {
-      const sampleS = serverS - ackInputTicks * SIM_DT - frame.startS;
-      const isFar = this.clockDeltaS == null || Math.abs(sampleS - this.clockDeltaS) > CLOCK_RESET_S;
-      this.clockDeltaS = isFar ? sampleS : this.clockDeltaS + (sampleS - this.clockDeltaS) * CLOCK_ALPHA;
-    }
-    return this.clockDeltaS == null ? -Infinity : serverS - this.clockDeltaS;
-  }
-
+  /** Put the tank on the screen, and let what was wrong fade. Once in each picture. */
   present(elapsedS = 0) {
     const dt = Math.max(0, Math.min(Number(elapsedS) || 0, 0.1));
     const decay = this.correctionTauS > 0 ? Math.exp(-dt / this.correctionTauS) : 0;
@@ -306,7 +302,7 @@ export class LocalTankPredictor {
     if (!this.holdRestingHull) {
       for (const key of HULL_CORRECTION_KEYS) this.correction[key] *= decay;
     }
-    copyPresentation(this.entity.state, this.simEntity.state, this.correction);
+    copyPresentation(this.entity.state, this.simEntity.state, this.#pose(), this.correction);
   }
 
   getStats() {

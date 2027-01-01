@@ -45,6 +45,9 @@ import { createBotNavigationGrid, planBotRoute } from './botRoutePlanner.js';
 import { CONSUMABLE_RULES, cooldownRemaining } from '../game/consumables.js';
 import { PLAYER_ACTION_BITS } from '../net/protocol.js';
 import { decodeAimIntent } from '../net/aimIntent.js';
+import { CRUSH_MIN_MPS, CRUSH_PRESS_GAP_S, CRUSH_PRESS_S, CRUSH_SPEED_KEEP, MAP_HALF_M } from './crushRules.js';
+import { hullContact } from './hullContact.js';
+import { captureMotion } from './motionState.js';
 import {
   activateSpecialAction,
   completeGuidedMissileFlight,
@@ -56,12 +59,7 @@ import {
 
 const BATTLE_LIMIT_S = 15 * 60;
 const FIRE_TICK_S = 0.5;
-const MAP_HALF_M = 508;
 const MAX_EVENTS = 128;
-const CRUSH_MIN_MPS = 6 / 3.6;
-const CRUSH_PRESS_S = 0.45;
-const CRUSH_PRESS_GAP_S = 0.2;
-const CRUSH_SPEED_KEEP = 0.94;
 const RAM_PAIR_COOLDOWN_S = 0.5;
 const TEAM_ALPHA = 'alpha';
 const TEAM_BRAVO = 'bravo';
@@ -257,7 +255,14 @@ function segmentTerrainHit(heightField, from, to) {
   return null;
 }
 
-function firstTankTrace(shell, entities) {
+/**
+ * How far back a shot may go to what the player saw at the click. More would
+ * be unfair to the one who is hit: they may be behind a wall by then.
+ */
+const MAX_REWIND_TICKS = 24;
+
+/** The first tank in the way, where each tank was `ticksAgo`. */
+function firstTankTrace(shell, entities, ticksAgo = 0) {
   let best = null;
   let bestDistance = Infinity;
   const segmentLength = shell.prevPos.distanceTo(shell.pos);
@@ -265,9 +270,9 @@ function firstTankTrace(shell, entities) {
     if (target.id === shell.shooterId || !target.state || !target.combat) continue;
     const radius = finite(target.spec.armor && target.spec.armor.boundingRadiusM,
       target.spec.dims.hullLengthM * 0.65);
-    const centerDistance = target.state.pos.distanceTo(shell.prevPos);
+    const pose = (ticksAgo > 0 && target.pastPoses.at(-ticksAgo)) || tankPoseFromState(target.state);
+    const centerDistance = pose.pos.distanceTo(shell.prevPos);
     if (centerDistance > segmentLength + radius + 2) continue;
-    const pose = tankPoseFromState(target.state);
     const hits = traceTank(shell.prevPos, shell.pos, pose, target.spec.armor,
       target.combat.eraSpent);
     if (!hits.length) continue;
@@ -388,6 +393,8 @@ export function createAuthoritativeMatch({
       kills: 0,
       damage: 0,
       consumableReadyAt: [0, 0, 0],
+      /** Where it was in the last ticks, oldest first. */
+      pastPoses: [],
       specialAction: createSpecialActionState(spec),
     };
     entities.push(entity);
@@ -486,6 +493,7 @@ export function createAuthoritativeMatch({
     entity.input.brake = input.brake;
     entity.input.fire = input.fire;
     entity.input.actionBits = input.actionBits | 0;
+    entity.input.viewTick = input.viewTick || 0;
     if (!specialActionLocksShell(entity)) {
       const shellSlot = Math.min(entity.spec.gun.shells.length - 1, input.shellSlot);
       if (shellSlot !== entity.combat.shellSlot) selectShell(entity.combat, shellSlot, entity.spec);
@@ -551,42 +559,16 @@ export function createAuthoritativeMatch({
     // Match the local simulation's hull-capsule contact instead of using a
     // circular force field. This keeps close formation driving natural and
     // gives ram damage a stable contact normal.
-    const mySeg = Math.max(halfL - halfW, 0);
     for (const other of entities) {
       if (other === entity || !other.state) continue;
-      const otherHalfW = other.spec.dims.widthM * 0.5;
-      const otherSeg = Math.max(other.spec.dims.hullLengthM * 0.5 - otherHalfW, 0);
-      const minDistance = halfW + otherHalfW;
-      const dx = pos.x - other.state.pos.x;
-      const dz = pos.z - other.state.pos.z;
-      const outer = mySeg + otherSeg + minDistance;
-      if (dx * dx + dz * dz > outer * outer) continue;
-      const ofx = Math.sin(other.state.yaw);
-      const ofz = Math.cos(other.state.yaw);
-      const parallel = fx * ofx + fz * ofz;
-      const alongSelf = dx * fx + dz * fz;
-      const alongOther = dx * ofx + dz * ofz;
-      const denom = 1 - parallel * parallel;
-      let selfT = denom > 1e-6
-        ? (parallel * alongOther - alongSelf) / denom
-        : -alongSelf;
-      selfT = Math.max(-mySeg, Math.min(mySeg, selfT));
-      let otherT = alongOther + parallel * selfT;
-      otherT = Math.max(-otherSeg, Math.min(otherSeg, otherT));
-      selfT = Math.max(-mySeg, Math.min(mySeg, parallel * otherT - alongSelf));
-      const wx = dx + fx * selfT - ofx * otherT;
-      const wz = dz + fz * selfT - ofz * otherT;
-      const distanceSq = wx * wx + wz * wz;
-      if (distanceSq >= minDistance * minDistance) continue;
-      const distance = Math.sqrt(Math.max(distanceSq, 1e-8));
-      const nx = distance > 1e-4 ? wx / distance : rx;
-      const nz = distance > 1e-4 ? wz / distance : rz;
-      const push = minDistance - distance;
+      const contact = hullContact(pos, yaw, entity.spec.dims, other.state.pos, other.state.yaw, other.spec.dims);
+      if (!contact) continue;
+      const { nx, nz, push } = contact;
       outPush.x += nx * push;
       outPush.z += nz * push;
-      if (distance > 1e-4) {
-        const relativeX = fx * entity.state.speed - ofx * other.state.speed;
-        const relativeZ = fz * entity.state.speed - ofz * other.state.speed;
+      if (contact.isApart) {
+        const relativeX = fx * entity.state.speed - Math.sin(other.state.yaw) * other.state.speed;
+        const relativeZ = fz * entity.state.speed - Math.cos(other.state.yaw) * other.state.speed;
         const closing = -(relativeX * nx + relativeZ * nz);
         if (closing > 0) pendingRams.push({ a: entity, b: other, closing });
       }
@@ -737,7 +719,7 @@ export function createAuthoritativeMatch({
     }
   }
 
-  function tryFire(entity) {
+  function tryFire(entity, tick) {
     const combat = entity.combat;
     if (!entity.input.fire || combat.destroyed || combat.reload.t > 0) return;
     if (combat.magazine && combat.magazine.rounds <= 0) return;
@@ -791,6 +773,13 @@ export function createAuthoritativeMatch({
       dz: _gunDir.z,
     });
     if (guidedSpecial) finishSpecialActionFire(entity, shell.id);
+    // The player clicked at what their screen showed, which is a while ago
+    // here. The shell flies that while at once, past the others as they were.
+    const { viewTick } = entity.input;
+    if (!viewTick || shellSpec.guided) return;
+    for (let ago = Math.min(MAX_REWIND_TICKS, tick - viewTick); ago > 0 && !shell.dead; ago--) {
+      flyShell(shell, SIM_DT, ago);
+    }
   }
 
   function recordShellHit(shell, hit, wasDestroyed = false) {
@@ -835,64 +824,65 @@ export function createAuthoritativeMatch({
     }
   }
 
-  function stepShells(dt) {
-    for (const shell of shells) {
-      if (shell.dead) continue;
-      const shooter = entityById.get(shell.shooterId);
-      if (specialActionGuidesShell(shooter, shell)) {
-        guideShellToward(shell, shooter.input?.aimPoint, dt);
-      }
-      stepShell(shell, dt);
-      const worldHit = segmentWorldHit(worldCollision, heightField, shell.prevPos, shell.pos);
-      const tankHit = firstTankTrace(shell, entities);
-      const segmentLength = shell.prevPos.distanceTo(shell.pos);
-      if (worldHit && (!tankHit || worldHit.t * segmentLength < tankHit.distance)) {
-        shell.pos.lerpVectors(shell.prevPos, shell.pos, worldHit.t);
-        if (isHeClass(shell.spec.type)) {
-          destroyedBeforeBurst.clear();
-          for (const entity of entities) {
-            destroyedBeforeBurst.set(entity.id, entity.combat.destroyed);
-          }
-          const hits = resolveHeBurst(shell, shell.pos, entities, null, null, rng);
-          for (const hit of hits) recordShellHit(
-            shell, hit, hit.targetId ? destroyedBeforeBurst.get(hit.targetId) : false,
-          );
-        } else {
-          shell.dead = true;
-        }
-        if (worldHit.record?.propIdx != null) {
-          const propObstacle = obstacleByPropIdx.get(worldHit.record.propIdx);
-          if (propObstacle?.crushable) destroyObstacle(propObstacle, null, 'shell');
-        }
-        emit('shell_impact', {
-          shellId: shell.id,
-          shooterId: shell.shooterId,
-          kind: worldHit.kind,
-          x: shell.pos.x,
-          y: shell.pos.y,
-          z: shell.pos.z,
-        });
-        continue;
-      }
-      if (!tankHit) continue;
+  function flyShell(shell, dt, ticksAgo = 0) {
+    const shooter = entityById.get(shell.shooterId);
+    if (specialActionGuidesShell(shooter, shell)) {
+      guideShellToward(shell, shooter.input?.aimPoint, dt);
+    }
+    stepShell(shell, dt);
+    const worldHit = segmentWorldHit(worldCollision, heightField, shell.prevPos, shell.pos);
+    const tankHit = firstTankTrace(shell, entities, ticksAgo);
+    const segmentLength = shell.prevPos.distanceTo(shell.pos);
+    if (worldHit && (!tankHit || worldHit.t * segmentLength < tankHit.distance)) {
+      shell.pos.lerpVectors(shell.prevPos, shell.pos, worldHit.t);
       if (isHeClass(shell.spec.type)) {
-        const burstPoint = tankHit.hits[0].point;
         destroyedBeforeBurst.clear();
         for (const entity of entities) {
           destroyedBeforeBurst.set(entity.id, entity.combat.destroyed);
         }
-        const hits = resolveHeBurst(
-          shell, burstPoint, entities, tankHit.target, tankHit.hits, rng,
-        );
+        const hits = resolveHeBurst(shell, shell.pos, entities, null, null, rng);
         for (const hit of hits) recordShellHit(
           shell, hit, hit.targetId ? destroyedBeforeBurst.get(hit.targetId) : false,
         );
       } else {
-        const wasDestroyed = tankHit.target.combat.destroyed;
-        const hit = resolveShellHit(shell, tankHit.target, tankHit.hits, rng);
-        recordShellHit(shell, hit, wasDestroyed);
+        shell.dead = true;
       }
+      if (worldHit.record?.propIdx != null) {
+        const propObstacle = obstacleByPropIdx.get(worldHit.record.propIdx);
+        if (propObstacle?.crushable) destroyObstacle(propObstacle, null, 'shell');
+      }
+      emit('shell_impact', {
+        shellId: shell.id,
+        shooterId: shell.shooterId,
+        kind: worldHit.kind,
+        x: shell.pos.x,
+        y: shell.pos.y,
+        z: shell.pos.z,
+      });
+      return;
     }
+    if (!tankHit) return;
+    if (isHeClass(shell.spec.type)) {
+      const burstPoint = tankHit.hits[0].point;
+      destroyedBeforeBurst.clear();
+      for (const entity of entities) {
+        destroyedBeforeBurst.set(entity.id, entity.combat.destroyed);
+      }
+      const hits = resolveHeBurst(
+        shell, burstPoint, entities, tankHit.target, tankHit.hits, rng,
+      );
+      for (const hit of hits) recordShellHit(
+        shell, hit, hit.targetId ? destroyedBeforeBurst.get(hit.targetId) : false,
+      );
+    } else {
+      const wasDestroyed = tankHit.target.combat.destroyed;
+      const hit = resolveShellHit(shell, tankHit.target, tankHit.hits, rng);
+      recordShellHit(shell, hit, wasDestroyed);
+    }
+  }
+
+  function stepShells(dt) {
+    for (const shell of shells) if (!shell.dead) flyShell(shell, dt);
     for (const shell of shells) {
       if (!shell.dead) continue;
       const shooter = entityById.get(shell.shooterId);
@@ -1006,7 +996,7 @@ export function createAuthoritativeMatch({
       }
     },
 
-    step({ dt, inputs }) {
+    step({ dt, tick, inputs }) {
       if (result) return;
       if (Math.abs(dt - SIM_DT) > 1e-9) {
         throw new Error(`authoritative match requires ${SIM_DT}s fixed steps`);
@@ -1040,9 +1030,13 @@ export function createAuthoritativeMatch({
         if (entity.combat.reload.t > 0) {
           tickReload(entity.combat, dt);
         }
-        tryFire(entity);
+        tryFire(entity, tick);
       }
       stepShells(dt);
+      for (const entity of entities) {
+        entity.pastPoses.push(tankPoseFromState(entity.state));
+        if (entity.pastPoses.length > MAX_REWIND_TICKS) entity.pastPoses.shift();
+      }
       fireTickAcc += dt;
       if (fireTickAcc >= FIRE_TICK_S) {
         fireTickAcc -= FIRE_TICK_S;
@@ -1106,6 +1100,7 @@ export function createAuthoritativeMatch({
           resultReason,
           destructibleRevision,
           destroyedObstacleIndices: destroyedObstacleIndices.slice(),
+          motion: viewer && !viewer.bot && !viewer.combat.destroyed ? captureMotion(viewer.state) : null,
         },
       });
     },
