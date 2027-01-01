@@ -12,24 +12,22 @@ const HOST = 'tank-host';
 const ENTER = 'tank-enter';
 const WAIT = 'tank-wait';
 const CONNECT_TIMEOUT_MS = 12_000;
-/** Who a player hears from when our own server runs the match. */
-const SERVER = 'server';
 
 function roomInfoOf(room, mode, me = room.me) {
   return {
     peerId: me.id,
-    hostId: room.host?.id || me.id,
+    hostId: room.host.id,
     roomCode: room.code,
     maxPlayers: MAX_ROOM_PLAYERS,
     mode,
   };
 }
 
-/** The lobby and the match of a Devs Listened room, for the player who hosts it or for a match server. */
+/** The lobby and the match of a Devs Listened room, for the player who hosts it or for a server. */
 export class PrivateRoomHostSession {
   constructor({
     room,
-    /** Who leads the lobby. On a match server that is a player it isn't itself. */
+    /** Who leads the lobby. On a server that is a player it isn't itself. */
     host = room?.me,
     mode = 'private',
     hostSpecId = null,
@@ -77,7 +75,7 @@ export class PrivateRoomHostSession {
       this.runtime.onState(() => this.#describe()),
     ];
     // For players who were here before this lobby, such as when the last host left.
-    if (room.me) room.send(HOST, {});
+    if (host.id === room.me.id) room.send(HOST, {});
     this.#describe();
   }
 
@@ -94,6 +92,9 @@ export class PrivateRoomHostSession {
     this.described = text;
     this.room.makePublic(about);
   }
+
+  /** For whoever came before this lobby was there. */
+  join(from, request) { this.#join(from, request); }
 
   #join(from, request) {
     if (this.closed || !from || from.isMe || typeof request?.connection !== 'string') return;
@@ -206,7 +207,7 @@ export class PrivateRoomClientSession {
     room,
     mode = 'private',
     selection = {},
-    /** The battlefield and team size, if this player turns out to lead the lobby on a match server. */
+    /** The battlefield and team size, if this player turns out to lead the lobby on a server. */
     lobby = {},
     onEnter = null,
     onWait = null,
@@ -218,7 +219,7 @@ export class PrivateRoomClientSession {
     this.roomInfo = roomInfoOf(room, mode);
     this.closed = false;
     const connection = createConnectionId();
-    const hostId = room.host?.id || SERVER;
+    const hostId = room.host.id;
     this.wire = new RoomWire(room);
     this.runtime = new MatchClientRuntime({
       transport: this.wire.open(hostId, connection),

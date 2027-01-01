@@ -299,8 +299,8 @@ export async function beginPrivateClientMatch({ session, playerId, lobbyState, e
     playerId: id,
     mapId: entry ? entry.mapId : lobbyState ? resolvePrivateMatchMap(lobbyState) : null,
     client,
-    /** Whether a match server runs the battle, and not another player. */
-    onServer: !!session.room && !session.room.host,
+    /** Whether a server runs the battle, and not another player. */
+    onServer: session.room?.host.role === 'server',
     ready() { return client.readyForMatch(); },
     onRoomState(listener) { return client.onRoomState(listener); },
     roomCommand(command) { return client.submitRoomCommand(command); },

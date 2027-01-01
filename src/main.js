@@ -95,6 +95,7 @@ import {
   sampleTankPresentationPose,
 } from './game/presentationPose.js';
 import { leadsLobby } from './net/lobby.js';
+import { ON_SERVER } from './net/onServer.js';
 import { PLAYER_ACTION_BITS } from './net/protocol.js';
 import { encodeAimIntent } from './net/aimIntent.js';
 import { mobileAutoAimCenter, pickMobileAutoAimTarget } from './game/mobileAutoAim.js';
@@ -6977,7 +6978,7 @@ relaxShaderChecks(renderer);
 // "fully initialised" and must not depend on a keypress.
 const entryReady = boot.ready();
 // Adds Play with friends to the menu that Devs Listened puts around the game.
-globalThis.DevsListened?.withFriends({ maxPlayers: 4, runHidden: true },
+globalThis.DevsListened?.withFriends({ maxPlayers: 4, runHidden: true, server: ON_SERVER },
   (room) => openRoom(room).catch((error) => console.error('[room] failed to open', error)),
   (error) => {
     getPlayMenu().then(async (menu) => {

@@ -1,4 +1,4 @@
-// Puts the rules of an online battle in one file for a match server: dist/match-server.js.
+// Puts what runs an online battle on a server in one file: dist/server.js.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
@@ -38,6 +38,6 @@ await build({
   configFile: false, publicDir: false, logLevel: 'warn', plugins: [mapsOnDemand, asciiOnly],
   build: {
     emptyOutDir: false, target: 'es2022', minify: true, outDir: at('dist'), chunkSizeWarningLimit: 20_000,
-    lib: { entry: at('src/net/matchServer.js'), formats: ['es'], fileName: () => 'match-server.js' },
+    lib: { entry: at('src/net/matchServer.js'), formats: ['es'], fileName: () => 'server.js' },
   },
 });

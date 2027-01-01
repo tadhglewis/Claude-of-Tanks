@@ -1,54 +1,56 @@
-// A room on a match server, without the network: nobody who plays hosts it.
+// A room on a server, without the network: nobody who plays hosts it.
 import assert from 'node:assert/strict';
-import { rules } from './matchServer.js';
+import serveRoom from './matchServer.js';
 import { PrivateRoomClientSession } from './privateRoomSession.js';
 import { beginPrivateClientMatch } from './privateMatchHandoff.js';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
-/** Behaves as a room with rules does: what players send only reaches the server. */
+/** Behaves as a room with a server file does: what players send only reaches that. */
 const people = new Map();
-let ended = false;
-const running = rules.open({
-  code: 'BCDFG',
-  players: () => [...people.values()].map(({ id, name }) => ({ id, name, away: false })),
-  send(name, data, to) {
-    const text = JSON.stringify(data);
-    assert.ok(text.length < 60_000, 'a message fits');
-    for (const player of people.values()) {
-      if (!to || player.id === to) setTimeout(() => player.emit(name, JSON.parse(text), { id: 'server' }));
-    }
-  },
-  end() { ended = true; },
-});
-
-function join(id, name) {
+function listening(more) {
   const listeners = new Map();
-  const player = {
-    id, name,
-    emit(event, ...values) { for (const run of [...listeners.get(event) || []]) run(...values); },
-  };
-  people.set(id, player);
   return {
-    code: 'BCDFG', me: { id, name }, host: undefined, isHost: false,
-    find: (wanted) => people.get(wanted),
+    ...more,
     on(event, run) {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(run);
       return () => listeners.get(event).delete(run);
     },
-    send(event, data) {
-      const text = JSON.stringify(data);
-      setTimeout(() => { if (people.has(id)) running.message(id, event, JSON.parse(text)); });
-    },
-    sendNewest(event, data) { this.send(event, data); },
-    leave() { if (people.delete(id)) running.leave(id); },
+    emit(event, ...values) { for (const run of [...listeners.get(event) || []]) run(...values); },
   };
 }
-async function run(ms) {
-  for (let at = 0; at < ms; at += 50) { running.tick(0.05); if (at % 250 === 0) await settle(); }
-  await settle();
+const server = { id: 'server', name: 'Server', role: 'server', isHost: true };
+const serverRoom = listening({
+  code: 'BCDFG', me: server, host: server, isHost: true, shared: {},
+  find: (id) => people.get(id),
+  send(name, data, to) {
+    const text = JSON.stringify(data);
+    assert.ok(text.length < 60_000, 'a message fits');
+    for (const player of people.values()) {
+      if (!to || player.id === to) setTimeout(() => player.room.emit(name, JSON.parse(text), server));
+    }
+  },
+  sendNewest(name, data, to) { this.send(name, data, to); },
+});
+const stop = serveRoom(serverRoom);
+
+function join(id, name) {
+  const room = listening({
+    code: 'BCDFG', me: { id, name }, host: server, isHost: false, shared: {},
+    find: (wanted) => (wanted === 'server' ? server : people.get(wanted)),
+    send(event, data) {
+      const text = JSON.stringify(data);
+      setTimeout(() => { if (people.has(id)) serverRoom.emit(event, JSON.parse(text), people.get(id)); });
+    },
+    sendNewest(event, data) { this.send(event, data); },
+    leave() { const gone = people.get(id); if (people.delete(id)) serverRoom.emit('leave', gone); },
+  });
+  people.set(id, { id, name, room });
+  return room;
 }
+/** The battle runs by itself, as it does on the server. */
+const run = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // This one only exists once every tank is registered.
 const selection = { specId: 't62mv1', equipment: [], camo: 'factory' };
@@ -98,6 +100,5 @@ assert.equal(lobby().hostId, 'bob-seat', 'and someone else leads');
 const later = own();
 for (let step = 0; step < 5; step++) { bobMatch.submitInput(drive, 0); await run(200); }
 assert.ok(Math.hypot(own().x - later.x, own().z - later.z) > 1, 'he still drives');
-assert.equal(ended, false);
-running.end();
+stop();
 console.log('match server selftest passed');

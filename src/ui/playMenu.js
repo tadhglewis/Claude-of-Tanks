@@ -9,6 +9,7 @@ import {
   MAX_ROOM_PLAYERS, PrivateRoomClientSession, PrivateRoomHostSession, onLobbyOpened,
 } from '../net/privateRoomSession.js';
 import { leadsLobby, serializeLobby } from '../net/lobby.js';
+import { ON_SERVER } from '../net/onServer.js';
 import { normalizePlayerName } from '../net/playerNames.js';
 import { ROOM_CODE_LENGTH, normalizeRoomCode } from '../net/protocol.js';
 import { ensureFonts, FONT_STACK, FONT_COND } from './fonts.js';
@@ -757,7 +758,7 @@ export function createPlayMenu({
   }
 
   /** Open the lobby if we host the room, or go to the one of whoever does. */
-  function startSession({ teamSize = null, playNow = false } = {}) {
+  function startSession({ teamSize = null, playNow = false, isPublic = false } = {}) {
     const wasPlaying = !!activeRoom || handedOff;
     const previous = session;
     const before = state;
@@ -765,7 +766,7 @@ export function createPlayMenu({
     clearLobby();
     if (wasPlaying && onRoomMoved) onRoomMoved();
     const selection = getSelection();
-    mode = devsRoom.shared?.public ? 'public' : 'private';
+    mode = isPublic || devsRoom.shared?.public ? 'public' : 'private';
     root.classList.toggle('public-mode', mode === 'public');
     if (devsRoom.isHost) {
       const own = session = new PrivateRoomHostSession({
@@ -799,13 +800,18 @@ export function createPlayMenu({
       lobby: {
         mapId: before?.mapId || selection.mapId,
         teamSize: before?.teamSize || teamSize || Number(createSizeSelect.value),
+        isPublic,
       },
       onWait: () => setStatus('This battle is almost over. You play in the next one.'),
       onEnter: (entry) => { if (session === own) beginNetworkHandoff(entry.lobby, 'client', entry); },
     });
     role = 'client';
     unsubscribeState = own.onState((next) => { if (session === own) renderLobby(next); });
-    return own.ready.catch((error) => {
+    return own.ready.then(() => {
+      if (!playNow || session !== own) return;
+      command({ type: 'set_ready', ready: true });
+      startMatch();
+    }, (error) => {
       // Someone else can have become the host meanwhile. Then there is a newer session.
       if (session === own) throw error;
     });
@@ -842,7 +848,7 @@ export function createPlayMenu({
     if (!site) throw new Error('Playing together isn’t available right now.');
     const name = normalizePlayerName(nameInput.value);
     if (name && !site.name) remember(PLAYER_NAME_KEY, name);
-    const options = { maxPlayers: MAX_ROOM_PLAYERS, runHidden: true, ...(name && !site.name ? { name } : {}) };
+    const options = { maxPlayers: MAX_ROOM_PLAYERS, runHidden: true, server: ON_SERVER, ...(name && !site.name ? { name } : {}) };
     setConnecting(true);
     try {
       if (kind === 'join') {
@@ -850,7 +856,8 @@ export function createPlayMenu({
       } else if (kind === 'public') {
         // The fullest battle with a free place, or a new one.
         const found = await site.playOnline(options);
-        await useRoom(found, found.isHost && !found.shared.public
+        const isNew = found.isHost || (ON_SERVER && found.players.length === 1);
+        await useRoom(found, isNew && !found.shared.public
           ? { isPublic: true, teamSize: PUBLIC_TEAM_SIZE, playNow: true } : {});
       } else {
         remember(ROOM_SIZE_KEY, createSizeSelect.value);
@@ -866,7 +873,7 @@ export function createPlayMenu({
 
   /** Battles with a free place. What they say about themselves comes from other players. */
   async function openBattles() {
-    const rooms = await online().publicRooms();
+    const rooms = await online().publicRooms(undefined, { server: ON_SERVER });
     return rooms.filter((entry) => entry.players < Math.min(entry.maxPlayers, MAX_ROOM_PLAYERS))
       .sort((a, b) => b.players - a.players);
   }

@@ -686,26 +686,6 @@
     })();
   </script>
 
-  <script>
-    // ?match-server plays online battles on a match server, where no player is the host. Only for trying it out: nothing links to it.
-    if (new URLSearchParams(location.search).has('match-server')) {
-      window.DL_SOCKET = class {
-        constructor() { setTimeout(() => this.onopen?.()); }
-        send(text) {
-          if (!this.socket) this.connect(text);
-          else if (this.socket.readyState === WebSocket.OPEN) this.socket.send(text);
-        }
-        // The first message says which room it is for.
-        connect(text) {
-          this.socket = new WebSocket('wss://devslistened-matches.tadhglewis.workers.dev/v1/claude-of-tanks/' + JSON.parse(text).code);
-          this.socket.onopen = () => this.socket.send(text);
-          this.socket.onmessage = (event) => this.onmessage?.(event);
-          this.socket.onclose = (event) => this.onclose?.(event);
-        }
-        close() { this.socket?.close(); }
-      };
-    }
-  </script>
   <script src="https://devslistened.tadhglewis.com/sdk/v1/multiplayer.js"></script>
   <script type="module" src="/src/analytics.js"></script>
   <script type="module" src="/src/main.js"></script>
