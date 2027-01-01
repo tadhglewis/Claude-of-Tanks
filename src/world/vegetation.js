@@ -1452,6 +1452,35 @@ function buildBushCards(rng, pal = {}) {
  * @returns {{group:THREE.Group, update:function(number,THREE.Vector3):void,
  *   setWindTime:function(number):void, treeObstacles:Array<{min:number[],max:number[]}>}}
  */
+// Every instanced layer spans the map, so without bounds of its own each one
+// was drawn whole, also the trees and grass behind the camera. Bounds come
+// from the placements: a tree that falls turns around its foot and stays
+// inside its sphere, and the margin holds the wind.
+const WIND_MARGIN_M = 3;
+const TREE_CELL_M = 256;
+function boundInstances(mesh, matrices, geometries = [mesh.geometry]) {
+  let reach = 0;
+  for (const g of geometries) {
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    reach = Math.max(reach, g.boundingSphere.center.length() + g.boundingSphere.radius);
+  }
+  const box = new THREE.Box3(), foot = new THREE.Vector3();
+  let scale = 0;
+  for (const m of matrices) {
+    box.expandByPoint(foot.setFromMatrixPosition(m));
+    scale = Math.max(scale, m.getMaxScaleOnAxis());
+  }
+  mesh.boundingSphere = box.getBoundingSphere(new THREE.Sphere());
+  mesh.boundingSphere.radius += reach * scale + WIND_MARGIN_M;
+  // The first draw is never skipped: it creates the buffers, which would
+  // otherwise all be created at once when the player turns around.
+  mesh.frustumCulled = false;
+  mesh.onAfterRender = () => {
+    mesh.frustumCulled = true;
+    mesh.onAfterRender = THREE.Object3D.prototype.onAfterRender;
+  };
+}
+
 export function createVegetation(heightField, engineCtx, seed = 2001, cfg = null) {
   const g = vegetationBuildSteps(heightField, engineCtx, seed, cfg, false);
   let r = g.next();
@@ -1799,6 +1828,9 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
     new Float64Array(grassPerChunk * 10),
     new Float64Array(grassPerChunk * 10),
   ];
+  function* chunkMatrices(mesh) {
+    for (let i = 0; i < mesh.count; i++) yield _m4.fromArray(mesh.instanceMatrix.array, i * 16);
+  }
   let grassBuildJob = null;
   function beginGrassChunk(gc) {
     grassBuildJob = gc;
@@ -1836,8 +1868,8 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
       }
       mesh.castShadow = false;
       mesh.receiveShadow = true;
-      mesh.frustumCulled = false; // visibility handled per-chunk in update()
-      mesh.visible = false;
+      boundInstances(mesh, chunkMatrices(mesh), [grassVariants[vv].geo, grassVariants[vv].geoFar]);
+      mesh.visible = false; // distance is handled per-chunk in update()
       mesh.matrixAutoUpdate = false;
       mesh.userData.aoExclude = true; // GTAO override prepass ignores alphaTest
       group.add(mesh);
@@ -2395,7 +2427,6 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
   // identical stacked-cone pines" was a top critique; every stand now mixes
   // three distinct crowns near and two silhouettes at range, on top of the
   // per-instance rotation/scale/tint jitter.
-  const NEAR_VARIANTS = 3, FAR_VARIANTS = 2;
   const treeGeo = {};
   const treeGeoFar = {};
   for (const sp of speciesList) {
@@ -2718,21 +2749,22 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
     for (const lobe of lobes) lobe.dispose();
     return merged;
   }
-  function makeTreeMesh(geo, mat, sp, isFoliage) {
+  function makeTreeMesh(source, mat, sp, isFoliage, members) {
+    const geo = new THREE.BufferGeometry(); // shares the tree, owns the fades
+    geo.setIndex(source.index);
+    for (const name in source.attributes) geo.setAttribute(name, source.attributes[name]);
+    if (!source.boundingSphere) source.computeBoundingSphere();
+    geo.boundingSphere = source.boundingSphere;
     // per-instance occlusion fade — EVERY geometry drawn with the tree hooks
     // must carry the attribute (near meshes are updated live; far meshes stay
-    // zero — a tree within camera range is always in the near partition)
-    if (!geo.getAttribute('aFadeI')) {
-      const fadeAttr = new THREE.InstancedBufferAttribute(new Float32Array(trees.length), 1);
-      fadeAttr.setUsage(THREE.DynamicDrawUsage);
-      geo.setAttribute('aFadeI', fadeAttr);
+    // zero — a tree within camera range is always in the near partition).
+    // aLodF is the LOD cross-fade dissolve share (aa-r1).
+    for (const name of ['aFadeI', 'aLodF']) {
+      const attr = new THREE.InstancedBufferAttribute(new Float32Array(members.length), 1);
+      attr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute(name, attr);
     }
-    if (!geo.getAttribute('aLodF')) { // aa-r1: LOD cross-fade dissolve share
-      const lodAttr = new THREE.InstancedBufferAttribute(new Float32Array(trees.length), 1);
-      lodAttr.setUsage(THREE.DynamicDrawUsage);
-      geo.setAttribute('aLodF', lodAttr);
-    }
-    const m = new THREE.InstancedMesh(geo, mat, trees.length);
+    const m = new THREE.InstancedMesh(geo, mat, members.length);
     // PERF (performance_budget r5): near/far partitions are rewritten while
     // the camera drives (repartitionTrees) — StaticDrawUsage instance buffers
     // sync-stall ANGLE-Metal on re-upload (see carpet note). Dynamic usage on
@@ -2744,7 +2776,7 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
     // cards do NOT receive shadows: per-card CSM self-shadowing turns half the
     // canopy pitch-black; the baked vertex-colour AO carries that job instead
     m.receiveShadow = !isFoliage;
-    m.frustumCulled = false;
+    boundInstances(m, members.map((t) => t.mat));
     m.count = 0;
     m.matrixAutoUpdate = false;
     if (isFoliage) {
@@ -2757,7 +2789,35 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
     group.add(m);
     return m;
   }
-  const nearMeshes = {}, farMeshes = {};
+  // Trees of one kind are grouped by where they stand, so that the groups
+  // behind the camera can be skipped. Shadows are the exception: their casters
+  // stay whole, because lighting.js already picks the trees in each cascade.
+  // A group is { meshes, slots }.
+  const treeGroups = [];
+  function groupTrees(list, key, buildMeshes, cellSize = TREE_CELL_M) {
+    const cells = new Map();
+    for (const t of list) {
+      const cell = Math.floor(t.x / cellSize) + ',' + Math.floor(t.z / cellSize);
+      if (!cells.has(cell)) cells.set(cell, []);
+      cells.get(cell).push(t);
+    }
+    for (const members of cells.values()) {
+      const group = { meshes: buildMeshes(members), slots: [] };
+      treeGroups.push(group);
+      for (const t of members) t[key] = group;
+    }
+  }
+  // Draws into the shadow maps only. three has no flag for that: an invisible
+  // material would skip the shadow pass too.
+  function castOnly(mesh) {
+    mesh.castShadow = true;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = false;
+    let count = 0;
+    mesh.onBeforeRender = () => { count = mesh.count; mesh.count = 0; };
+    mesh.onAfterRender = () => { mesh.count = count; };
+    return mesh;
+  }
   // PERF NOTE (performance_budget r5): a cascade shadow-proxy LOD for the
   // near-tree canopy cards was prototyped here and MEASURED NET-NEGATIVE:
   // the cards' whole cascade share is only ~0.29 M tris/frame, while a
@@ -2768,43 +2828,53 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
   // shadow-triangle mass is props/buildings (-0.66 M measured with props
   // castShadow off) — see docs/handoff/performance_budget-r5.md §3.
   for (const sp of speciesList) {
-    nearMeshes[sp] = treeGeo[sp].map((g) => {
-      const trunk = makeTreeMesh(g.trunk, barkMat, sp, false);
-      // shadow-stability r2: The opaque canopy proxy is deliberately coarse
-      // and stable on broad ground receivers, but projecting that same mask
-      // onto a narrow bark cylinder makes its lit face jump between dark and
-      // light samples while the chase camera crosses cascade texels. Bark
-      // already has normal-mapped/direct-light form shading, so keep the
-      // trunk as a ground shadow CASTER without letting canopy/self shadows
-      // crawl across its visible surface.
-      trunk.receiveShadow = false;
-      trunk.userData.treeTrunk = true;
-      const foliage = makeTreeMesh(g.cards, foliageMats[sp], sp, true);
-      // The visible alpha cards no longer enter the shadow pass; their
-      // low-frequency proxy below owns crown shade without cutout shimmer.
-      foliage.castShadow = false;
-      const shadowProxy = makeTreeMesh(
-        buildCanopyShadowProxy(g.cards), canopyShadowMat, sp, false);
-      shadowProxy.receiveShadow = false;
-      shadowProxy.userData.shadowOnly = true;
-      shadowProxy.userData.canopyShadowProxy = true;
-      return [trunk, foliage, shadowProxy];
+    treeGeo[sp].forEach((g, k) => {
+      const ofKind = trees.filter((t) => t.species === sp && t.variant === k);
+      groupTrees(ofKind, 'nearGroup', (members) => {
+        // shadow-stability r2: The opaque canopy proxy is deliberately coarse
+        // and stable on broad ground receivers, but projecting that same mask
+        // onto a narrow bark cylinder makes its lit face jump between dark and
+        // light samples while the chase camera crosses cascade texels. Bark
+        // already has normal-mapped/direct-light form shading, so keep the
+        // trunk as a ground shadow CASTER without letting canopy/self shadows
+        // crawl across its visible surface.
+        const trunk = makeTreeMesh(g.trunk, barkMat, sp, false, members);
+        trunk.castShadow = false;
+        trunk.receiveShadow = false;
+        trunk.userData.treeTrunk = true;
+        const foliage = makeTreeMesh(g.cards, foliageMats[sp], sp, true, members);
+        // The visible alpha cards no longer enter the shadow pass; their
+        // low-frequency proxy below owns crown shade without cutout shimmer.
+        foliage.castShadow = false;
+        return [trunk, foliage];
+      });
+      groupTrees(ofKind, 'castGroup', (members) => {
+        const trunk = castOnly(makeTreeMesh(g.trunk, barkMat, sp, false, members));
+        trunk.userData.treeTrunk = true;
+        const shadowProxy = castOnly(makeTreeMesh(
+          buildCanopyShadowProxy(g.cards), canopyShadowMat, sp, false, members));
+        shadowProxy.userData.shadowOnly = true;
+        shadowProxy.userData.canopyShadowProxy = true;
+        return [trunk, shadowProxy];
+      }, Infinity);
     });
     // r7: far LOD is now a 2-variant array (silhouette variety at range)
-    farMeshes[sp] = treeGeoFar[sp].map((g) => {
-      const farCanopy = makeTreeMesh(g.canopy, canopyFarMat, sp, false);
-      farCanopy.receiveShadow = false; // CSM self-shadow at range = black crowns
-      const farTrunk = makeTreeMesh(g.trunk, barkMat, sp, false);
-      farTrunk.receiveShadow = false;
-      farTrunk.userData.treeTrunk = true;
-      const pair = [farTrunk, farCanopy];
-      // PERF (perf-budget r3): far-partition trees (beyond ~260 m) do NOT cast
-      // shadows — a tree shadow out there is subpixel at 1080p (see lighting.js
-      // far-cascade rationale) yet every lobe/trunk was re-rasterized by the
-      // CSM cascade passes; with the density boost this alone was millions of
-      // tris/frame of invisible shadow work.
-      for (const m of pair) m.castShadow = false;
-      return pair;
+    treeGeoFar[sp].forEach((g, k) => {
+      groupTrees(trees.filter((t) => t.species === sp && t.fv === k), 'farGroup', (members) => {
+        const farCanopy = makeTreeMesh(g.canopy, canopyFarMat, sp, false, members);
+        farCanopy.receiveShadow = false; // CSM self-shadow at range = black crowns
+        const farTrunk = makeTreeMesh(g.trunk, barkMat, sp, false, members);
+        farTrunk.receiveShadow = false;
+        farTrunk.userData.treeTrunk = true;
+        const pair = [farTrunk, farCanopy];
+        // PERF (perf-budget r3): far-partition trees (beyond ~260 m) do NOT cast
+        // shadows — a tree shadow out there is subpixel at 1080p (see lighting.js
+        // far-cascade rationale) yet every lobe/trunk was re-rasterized by the
+        // CSM cascade passes; with the density boost this alone was millions of
+        // tris/frame of invisible shadow work.
+        for (const m of pair) m.castShadow = false;
+        return pair;
+      });
     });
   }
 
@@ -3007,7 +3077,7 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
   let occlAny = false;      // skip the sweep entirely once everything settled
   const _dirtyFadeAttrs = new Set();
   function writeTreeFade(t) {
-    for (const m of nearMeshes[t.species][t.variant]) {
+    for (const m of t.nearGroup.meshes) {
       const attr = m.geometry.attributes.aFadeI;
       attr.array[t.slot] = t.fade;
       // PERF (performance_budget r5): ranged upload — the full 20 KB fade
@@ -3116,11 +3186,6 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
   // 22-224 ms — the certification p99/p1 killer). Now a crossing tree is
   // swap-removed from its old group and appended to its new one, and only the
   // two touched slots upload via addUpdateRange (tens of floats, no stall).
-  const nearSlots = {}, farSlots = {};
-  for (const sp of speciesList) {
-    nearSlots[sp] = Array.from({ length: NEAR_VARIANTS }, () => []);
-    farSlots[sp] = Array.from({ length: FAR_VARIANTS }, () => []);
-  }
   /** Flag one instance slot's matrix/color/fade for a ranged GPU upload. */
   function markSlotDirty(m, slot) {
     m.instanceMatrix.addUpdateRange(slot * 16, 16);
@@ -3149,7 +3214,7 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
       markSlotDirty(m, slot);
     }
   }
-  function removeFromGroup(meshes, slots, t, key, fade) {
+  function removeFromGroup({ meshes, slots }, t, key, fade) {
     const i = t[key];
     const last = slots.pop();
     if (last !== t) {
@@ -3164,7 +3229,7 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
     t[key] = -1;
     for (const m of meshes) { m.count = slots.length; m.visible = slots.length > 0; }
   }
-  function addToGroup(meshes, slots, t, key, fade) {
+  function addToGroup({ meshes, slots }, t, key, fade) {
     const i = slots.length;
     slots.push(t);
     t[key] = i;
@@ -3190,7 +3255,7 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
   const lodTransitions = []; // { t, dir: +1 near-fades-out | -1 near-fades-in }
   function writeLodFade(t) {
     if (t.slot < 0) return;
-    for (const m of nearMeshes[t.species][t.variant]) {
+    for (const m of t.nearGroup.meshes) {
       const lf = m.geometry.attributes.aLodF;
       lf.array[t.slot] = t.lodF;
       lf.addUpdateRange(t.slot, 1);
@@ -3211,10 +3276,11 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
       }
       if (tr.dir > 0) { // near faded out — retire the near representation
         t.lodF = 0;
-        removeFromGroup(nearMeshes[t.species][t.variant], nearSlots[t.species][t.variant], t, 'slot', true);
+        removeFromGroup(t.nearGroup, t, 'slot', true);
+        removeFromGroup(t.castGroup, t, 'cslot', true);
       } else {          // near fully in — drop the far stand-in beneath it
         writeLodFade(t);
-        removeFromGroup(farMeshes[t.species][t.fv], farSlots[t.species][t.fv], t, 'fslot', false);
+        removeFromGroup(t.farGroup, t, 'fslot', false);
       }
       t.lodT = false;
       lodTransitions.splice(i, 1);
@@ -3231,75 +3297,39 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
           t.near = false;
           t.lodT = true;
           t.lodF = 0; // near side starts solid, dissolves out
-          addToGroup(farMeshes[t.species][t.fv], farSlots[t.species][t.fv], t, 'fslot', false);
+          addToGroup(t.farGroup, t, 'fslot', false);
           lodTransitions.push({ t, dir: 1 });
         }
       } else if (d < treeNearIn || promo) {
         t.near = true;
         t.lodT = true;
         t.lodF = 1; // near side arrives fully dissolved, fades in
-        addToGroup(nearMeshes[t.species][t.variant], nearSlots[t.species][t.variant], t, 'slot', true);
+        addToGroup(t.nearGroup, t, 'slot', true);
+        addToGroup(t.castGroup, t, 'cslot', true);
         lodTransitions.push({ t, dir: -1 });
       }
     }
   }
-  /** One-time full partition build (map load / world rebuild): plain full
-   * uploads, and seeds the slot bookkeeping the incremental path maintains. */
+  /** One-time full partition build (map load / world rebuild). It marks every
+   * slot it writes, and never asks for a plain full upload: a group out of view
+   * uploads later, and by then a marked slot would have replaced that request. */
   function rebuildPartitionFull(camPos) {
     _partitionBuilt = true;
-    for (const sp of speciesList) {
-      for (const a of nearSlots[sp]) a.length = 0;
-      for (const a of farSlots[sp]) a.length = 0;
-    }
+    for (const g of treeGroups) g.slots.length = 0;
     for (const t of trees) {
       const d = Math.hypot(t.x - camPos.x, t.z - camPos.z);
       t.near = d < treeNearIn || (t.near && d <= treeNearOut) ||
         scopePromoted(t, camPos);
+      t.slot = t.cslot = t.fslot = -1;
       if (t.near) {
-        const slots = nearSlots[t.species][t.variant];
-        t.slot = slots.length;
-        t.fslot = -1;
-        slots.push(t);
-        for (const m of nearMeshes[t.species][t.variant]) {
-          m.setMatrixAt(t.slot, t.mat);
-          m.setColorAt(t.slot, t.tint);
-          m.geometry.attributes.aFadeI.array[t.slot] = t.fade;
-        }
+        addToGroup(t.nearGroup, t, 'slot', true);
+        addToGroup(t.castGroup, t, 'cslot', true);
       } else {
-        const slots = farSlots[t.species][t.fv];
-        t.fslot = slots.length;
-        t.slot = -1;
-        slots.push(t);
-        for (const m of farMeshes[t.species][t.fv]) {
-          m.setMatrixAt(t.fslot, t.mat);
-          m.setColorAt(t.fslot, t.tint);
-          const fa = m.geometry.attributes.aFadeI;
-          if (fa) fa.array[t.fslot] = 0;
-        }
+        addToGroup(t.farGroup, t, 'fslot', false);
       }
     }
-    for (const sp of speciesList) {
-      for (let vi = 0; vi < NEAR_VARIANTS; vi++) {
-        for (const m of nearMeshes[sp][vi]) {
-          m.count = nearSlots[sp][vi].length;
-          m.instanceMatrix.clearUpdateRanges();
-          m.instanceMatrix.needsUpdate = true;
-          if (m.instanceColor) { m.instanceColor.clearUpdateRanges(); m.instanceColor.needsUpdate = true; }
-          const fa = m.geometry.attributes.aFadeI;
-          fa.clearUpdateRanges();
-          fa.needsUpdate = true;
-          m.visible = m.count > 0;
-        }
-      }
-      for (let fi = 0; fi < FAR_VARIANTS; fi++) {
-        for (const m of farMeshes[sp][fi]) {
-          m.count = farSlots[sp][fi].length;
-          m.instanceMatrix.clearUpdateRanges();
-          m.instanceMatrix.needsUpdate = true;
-          if (m.instanceColor) { m.instanceColor.clearUpdateRanges(); m.instanceColor.needsUpdate = true; }
-          m.visible = m.count > 0;
-        }
-      }
+    for (const { meshes, slots } of treeGroups) {
+      for (const m of meshes) { m.count = slots.length; m.visible = slots.length > 0; }
     }
   }
 
@@ -3340,8 +3370,11 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
       if (!t || !t.crushed || !t.uprightMat) continue;
       t.crushed = false;
       t.mat.copy(t.uprightMat);
-      if (t.slot >= 0) writeTreeSlot(nearMeshes[t.species][t.variant], t.slot, t, t.fade);
-      if (t.fslot >= 0) writeTreeSlot(farMeshes[t.species][t.fv], t.fslot, t, 0);
+      if (t.slot >= 0) {
+        writeTreeSlot(t.nearGroup.meshes, t.slot, t, t.fade);
+        writeTreeSlot(t.castGroup.meshes, t.cslot, t, t.fade);
+      }
+      if (t.fslot >= 0) writeTreeSlot(t.farGroup.meshes, t.fslot, t, 0);
     }
   }
   function updateTreeCrush(dt) {
@@ -3361,10 +3394,11 @@ function* vegetationBuildSteps(heightField, engineCtx, seed, cfg, deferFarGrass)
         .multiply(_tcm2.makeTranslation(-a.x, -a.y, -a.z))
         .multiply(a.base);
       if (a.t.slot >= 0) {
-        writeTreeSlot(nearMeshes[a.t.species][a.t.variant], a.t.slot, a.t, a.t.fade);
+        writeTreeSlot(a.t.nearGroup.meshes, a.t.slot, a.t, a.t.fade);
+        writeTreeSlot(a.t.castGroup.meshes, a.t.cslot, a.t, a.t.fade);
       }
       if (a.t.fslot >= 0) {
-        writeTreeSlot(farMeshes[a.t.species][a.t.fv], a.t.fslot, a.t, 0);
+        writeTreeSlot(a.t.farGroup.meshes, a.t.fslot, a.t, 0);
       }
       if (a.u >= 1.1) treeCrushAnims.splice(k, 1); // final pose persists in t.mat
     }
