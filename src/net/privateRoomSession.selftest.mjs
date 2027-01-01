@@ -39,6 +39,7 @@ class Hub {
           setTimeout(() => entry.room.emit(event, JSON.parse(text), entry.room.find(id)));
         }
       },
+      sendNewest(event, data, to) { room.send(event, data, to); },
       makePublic(about) { assert.ok(room.isHost); hub.about = about; },
       leave() { hub.leave(id); },
     };

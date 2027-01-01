@@ -23,6 +23,8 @@ function roomOf(room) {
     me: null,
     find: (id) => room.players().find((player) => player.id === id),
     send: (name, data, to) => room.send(name, data, to),
+    // Only a room in a player's browser can skip what is old.
+    sendNewest: (name, data, to) => room.send(name, data, to),
     leave: () => room.end(),
     on(event, run) {
       if (!listeners.has(event)) listeners.set(event, new Set());

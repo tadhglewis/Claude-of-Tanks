@@ -41,6 +41,7 @@ function join(id, name) {
       const text = JSON.stringify(data);
       setTimeout(() => { if (people.has(id)) running.message(id, event, JSON.parse(text)); });
     },
+    sendNewest(event, data) { this.send(event, data); },
     leave() { if (people.delete(id)) running.leave(id); },
   };
 }

@@ -3,7 +3,8 @@
  *
  * Every pair of host and player has one transport. It has a reliable lane for
  * the lobby, combat events and control, and a lane for snapshots and input of
- * which only the newest matters. Both lanes run over the same connection.
+ * which only the newest matters. Both lanes run over the same connection, and
+ * the room skips older state for someone whose connection can't keep up.
  */
 import { TransportClosedError } from './loopbackTransport.js';
 import { snapshotWireCodec } from './snapshotWireCodec.js';
@@ -70,7 +71,7 @@ export class RoomWire {
     const stats = { sent: 0, received: 0, stateSent: 0, stateDropped: 0, inputSent: 0, inputBatches: 0 };
     const isAway = () => !this.online || !!room.find(id)?.away;
     const assertOpen = () => { if (closedReason != null) throw new TransportClosedError(); };
-    const sendReplaceable = (...messages) => room.send(
+    const sendReplaceable = (...messages) => room.sendNewest(
       STATE, [connection, ...messages.map((message) => decoder.decode(snapshotWireCodec.encode(message)))], id);
     const flushInput = () => {
       inputTimer = null;
