@@ -2463,7 +2463,7 @@ export function initHud(bus) {
       // blocking distance under the aim circle (controls_gunnery r2)
       ctx.fillStyle = PEN_RED;
       ctx.font = `700 12.5px ${FONT_COND}`;
-      ctx.fillText(`SHOT BLOCKED ${Math.round(view.blockedDistM)} m`, cx, cy + Math.max(58, r + 19));
+      ctx.fillText(`PATH BLOCKED ${Math.round(view.blockedDistM)} m`, cx, cy + Math.max(58, r + 19));
     } else if (view.gunLimitSpec) {
       // r3 (gameplay_feel): label only genuine spec pins (depression/
       // elevation/casemate) or terrain-clearance pins at range — the tint

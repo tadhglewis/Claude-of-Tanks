@@ -16,7 +16,12 @@ while (timeS < 4) {
   if (timeS > 1.5) distances.push(tank.z - camera.z);
 }
 assert.ok(Math.max(...distances) - Math.min(...distances) < 0.001, 'the camera stays at the same distance from a steady tank');
-assert.ok(Math.abs(distances[0] - 1.5) < 0.001, 'which is how far the tank goes in the delay');
+
+// The same drive the way the game eases, at a steady 60 pictures a second.
+let eased = 0;
+let tankZ = 0;
+for (let picture = 0; picture < 240; picture++) { tankZ += 15 / 60; eased += (tankZ - eased) * (1 - Math.exp(-1 / 60 / 0.1)); }
+assert.ok(Math.abs(distances[0] - (tankZ - eased)) < 0.001, 'which is where it is at 60 pictures a second');
 
 const before = { ...camera };
 followPoint(camera, last, { x: 9, y: 9, z: 9 }, 0, 0.1);

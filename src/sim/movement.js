@@ -649,9 +649,6 @@ export function resetTankVerticalState(state, y = state?.pos?.y, verticalSpeed =
   if (state._sup) state._sup.x = NaN;
 }
 
-/** How far a hull is moved out of something in a tick, besides what it drove into it. */
-const MAX_PUSH_OUT_M = 0.08;
-
 /**
  * Advance one tank by `dt` seconds: terrain-resistance-gated hp/t acceleration,
  * slope penalty/overspeed + gravity slide, pivot/neutral track steering with
@@ -949,12 +946,6 @@ export function updateTank(entity, heightField, dt, collide = null) {
     _push.set(0, 0, 0);
     state.impactMps = 0;
     if (collide(state.pos, radiusM, _push)) {
-      // Running into something, the hull is never further in than it drove in
-      // this tick. Deeper means that it slid off the top of a rock: it's moved
-      // out within moments, and not thrown meters aside at once.
-      const pushM = Math.hypot(_push.x, _push.z);
-      const mostM = Math.abs(state.speed) * dt + MAX_PUSH_OUT_M;
-      if (pushM > mostM) _push.multiplyScalar(mostM / pushM);
       state.pos.add(_push);
       // r2 (blocked-drive wheelspin — round critique MAJOR): the pushback used
       // to restore position while leaving state.speed untouched, so a tank
