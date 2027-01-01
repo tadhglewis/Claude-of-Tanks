@@ -2670,6 +2670,8 @@ let networkBridge = null;
 let networkStatus = null;
 let latestNetworkSnapshot = null;
 let networkActionBitsPending = 0;
+let networkFirePending = false;
+let networkPumpedAtMs = -1;
 let networkSpectator = false;
 let activeNetworkRoom = null;
 let unsubscribeNetworkRoom = null;
@@ -2903,14 +2905,23 @@ function pumpNetworkMatch(dt, nowMs) {
     if (game.phase === 'battle' && !game.result) networkBridge?.endDisconnected?.();
     return;
   }
+  const { inputClock } = networkMatch.client;
+  // The page may have stood still for longer than one picture is meant to cover.
+  const ticks = inputClock.advance(networkPumpedAtMs < 0 ? dt : (nowMs - networkPumpedAtMs) / 1000);
+  networkPumpedAtMs = nowMs;
+  const frame = game.phase === 'battle' ? networkInputFrame() : null;
+  // A picture can come before the next tick. What you pressed in it goes with that tick.
+  networkFirePending = !!frame && (networkFirePending || frame.fire);
+  const playerInput = frame && ticks > 0 ? { ...frame, fire: networkFirePending, ticks } : null;
+  if (playerInput) networkFirePending = false;
+  networkBridge?.setInputAlpha(inputClock.alpha);
   if (networkMatch.role === 'host') {
-    const playerInput = game.phase === 'battle' ? networkInputFrame() : null;
     const submittedActionBits = playerInput?.actionBits || 0;
     if (submittedActionBits) networkActionBitsPending &= ~submittedActionBits;
     try {
       const snapshot = networkMatch.advance(dt * 1000, playerInput);
       if (playerInput && networkMatch.client?.lastSubmittedInputSeq != null) {
-        networkBridge?.recordInput(playerInput, dt, networkMatch.client.lastSubmittedInputSeq);
+        networkBridge?.recordInput(playerInput, ticks, networkMatch.client.lastSubmittedInputSeq, inputClock.alpha);
       }
       acceptNetworkSnapshot(snapshot, dt);
     } catch (error) {
@@ -2918,13 +2929,13 @@ function pumpNetworkMatch(dt, nowMs) {
       console.error('[network] host pump failed', error);
     }
   } else {
-    const playerInput = game.phase === 'battle' ? networkInputFrame() : null;
     if (playerInput && networkMatch.client.connected && networkMatch.submitInput(playerInput)) {
       networkActionBitsPending = 0;
       networkBridge?.recordInput(
         playerInput,
-        dt,
+        ticks,
         networkMatch.client.lastSubmittedInputSeq,
+        inputClock.alpha,
       );
     }
     acceptNetworkSnapshot(networkMatch.update(nowMs), dt);
@@ -2939,6 +2950,8 @@ function disposeNetworkPresentation() {
   networkStatus = null;
   latestNetworkSnapshot = null;
   networkActionBitsPending = 0;
+  networkFirePending = false;
+  networkPumpedAtMs = -1;
   pendingNetworkEvents.length = 0;
   networkSpectator = false;
 }

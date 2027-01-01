@@ -173,6 +173,39 @@ assert.equal(timedMatch.resultReason, 'time_limit');
 assert.equal(timedMatch.snapshot({ tick: 60, serverTimeMs: 1000,
   viewerId: 'time-a', ackInputSeq: 0 }).meta.resultReason, 'time_limit');
 
+// The player shoots at a tank that has left since, which their screen can't show yet.
+for (const [delay, isHit] of [[14, true], [0, false]]) {
+  const late = createAuthoritativeMatch({
+    countdownS: 0,
+    players: [
+      { id: 'late-a', specId: 'm1a2', team: 'alpha', spawn: { x: 0, z: -50, yaw: 0 } },
+      { id: 'late-b', specId: 'm1a2', team: 'bravo', spawn: { x: 0, z: -15, yaw: Math.PI / 2 } },
+    ],
+  });
+  late.onMatchReady();
+  const shooter = late.entityById.get('late-a');
+  const target = late.entityById.get('late-b');
+  let now = 0;
+  const step = (fire) => {
+    const { pos } = shooter.state;
+    late.step({ dt: 1 / 60, tick: ++now, inputs: new Map([['late-a', {
+      throttle: 0, steer: 0, brake: true, fire, aimYaw: 0, aimDistance: 35, shellSlot: 0,
+      aimPitch: Math.atan2(target.state.pos.y + 1.2 - pos.y, 35), viewTick: delay ? now - delay : 0,
+    }]]) });
+  };
+  for (let index = 0; index < 240; index++) step(false);
+  target.state.pos.x += 14;
+  for (let index = 0; index < 10; index++) step(false);
+  const { hp } = target.combat;
+  step(true);
+  for (let index = 0; index < 20; index++) step(false);
+  const events = late.snapshot({ tick: now, serverTimeMs: now * 1000 / 60, viewerId: 'late-a', ackInputSeq: 0 }).events;
+  assert.ok(events.some((event) => event.type === 'shell_fired'), 'it fires');
+  assert.equal(events.some((event) => event.type === 'shell_hit' && event.targetId === 'late-b'), isHit,
+    isHit ? 'a shot hits what the player saw' : 'and without a delay, only what is there');
+  assert.ok(target.combat.hp <= hp);
+}
+
 const eliminatedMatch = createAuthoritativeMatch({
   countdownS: 0,
   players: [

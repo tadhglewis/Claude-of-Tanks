@@ -6,6 +6,8 @@
  * authoritative host validates all client-authored fields here.
  */
 
+import { MAX_INPUT_TICKS } from './inputClock.js';
+
 export const PROTOCOL_VERSION = 7;
 export const MATCH_TICK_HZ = 60;
 export const SNAPSHOT_HZ = 20;
@@ -176,10 +178,22 @@ export function normalizePlayerInput(value) {
   if (!Number.isInteger(actionBits) || actionBits < 0 || actionBits > 0xffff) {
     throw new ProtocolError('invalid_input', 'actionBits must be an unsigned 16-bit integer');
   }
+  const viewTick = Number(value.viewTick ?? 0);
+  if (!Number.isSafeInteger(viewTick) || viewTick < 0) {
+    throw new ProtocolError('invalid_input', 'viewTick is out of range');
+  }
+  const ticks = Number(value.ticks ?? 1);
+  if (!Number.isInteger(ticks) || ticks < 1 || ticks > MAX_INPUT_TICKS) {
+    throw new ProtocolError('invalid_input', 'ticks is out of range');
+  }
   return {
     inputSeq,
     clientTick,
     snapshotAckTick,
+    /** The authority's tick at which the player's screen showed the others. */
+    viewTick,
+    /** For how many simulation ticks the player's own screen followed this. */
+    ticks,
     throttle,
     steer,
     brake: !!value.brake,

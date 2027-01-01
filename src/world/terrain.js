@@ -1533,9 +1533,14 @@ float gSeaFoam; // maps r1: foam coverage this fragment (mattes the water gloss)
 vec2 gWallUVx; vec2 gWallUVz; float gWallW;
 float gTileMix; // r8 anti-tiling: stochastic rotation-blend weight (set in splatCompute)
 float gCliffJ;  // r8: per-cliff jitter field (set with the wall basis)
+// Under this, a layer's share can't be seen. Every layer is read several times
+// at up to 16 samples each, so those that don't show are not read at all: the
+// ground took half of the time of a whole picture.
+const float SEEN = 0.004;
 vec4 splatSamp(sampler2D t, vec2 uv, float df, float mb) {
-  vec4 nearS = texture2D(t, uv, mb);
-  if (df < 0.004) return nearS;
+  vec4 nearS = vec4(0.0);
+  if (df < 1.0 - SEEN) nearS = texture2D(t, uv, mb);
+  if (df < SEEN) return nearS;
   // r5 terrain_environment: the far variant re-samples the SAME hand-painted
   // blade-stroke sheet at 0.2317x scale — its 7-12 px curved strokes became
   // half-meter Van Gogh brush swirls across the whole 45-160 m band (the
@@ -1564,21 +1569,26 @@ vec4 splatSamp(sampler2D t, vec2 uv, float df, float mb) {
 // no world-periodic feature survives more than ~one tile in any direction.
 const mat2 TILEROT = mat2(0.7431, 0.6691, -0.6691, 0.7431);
 vec4 groundSamp(sampler2D t, vec2 uv, float df, float mb) {
-  vec4 sA = splatSamp(t, uv, df, mb);
-  vec4 sB = splatSamp(t, TILEROT * uv * 1.16 + vec2(0.37, 0.61), df, mb);
+  vec4 sA = vec4(0.0), sB = vec4(0.0);
+  if (gTileMix < 1.0 - SEEN) sA = splatSamp(t, uv, df, mb);
+  if (gTileMix > SEEN) sB = splatSamp(t, TILEROT * uv * 1.16 + vec2(0.37, 0.61), df, mb);
   return mix(sA, sB, gTileMix);
 }
 // normal-map variant: the rotated sample's tangent-space xy must be counter-
 // rotated back into the world frame or its bump lighting points 42 deg off
 vec4 groundNrm(sampler2D t, vec2 uv, float df, float mb) {
-  vec4 sA = splatSamp(t, uv, df, mb);
-  vec4 sB = splatSamp(t, TILEROT * uv * 1.16 + vec2(0.37, 0.61), df, mb);
+  vec4 sA = vec4(0.5, 0.5, 1.0, 1.0), sB = sA;
+  if (gTileMix < 1.0 - SEEN) sA = splatSamp(t, uv, df, mb);
+  if (gTileMix > SEEN) sB = splatSamp(t, TILEROT * uv * 1.16 + vec2(0.37, 0.61), df, mb);
   vec2 nB = sB.xy * 2.0 - 1.0;
   sB.xy = vec2(0.7431 * nB.x + 0.6691 * nB.y, -0.6691 * nB.x + 0.7431 * nB.y) * 0.5 + 0.5;
   return mix(sA, sB, gTileMix);
 }
 vec4 wallSamp(sampler2D t, float sc, float df, float mb) {
-  return mix(splatSamp(t, gWallUVx * sc, df, mb), splatSamp(t, gWallUVz * sc, df, mb), gWallW);
+  vec4 wX = vec4(0.0), wZ = vec4(0.0);
+  if (gWallW < 1.0 - SEEN) wX = splatSamp(t, gWallUVx * sc, df, mb);
+  if (gWallW > SEEN) wZ = splatSamp(t, gWallUVz * sc, df, mb);
+  return mix(wX, wZ, gWallW);
 }
 vec3 wallTex(sampler2D t, float sc) {
   return mix(texture2D(t, gWallUVx * sc).xyz, texture2D(t, gWallUVz * sc).xyz, gWallW);
@@ -1734,8 +1744,11 @@ void splatCompute() {
     // world-XZ field (constant down a vertical column, drifting along the
     // wall run) offsets the V coordinate and stretches bed thickness ±13%
     // per cliff, so bed sequences undulate and never sync between faces.
-    float cliffJ = texture2D(uNoise, wp.xz * 0.0013 + vec2(0.57, 0.23)).g;
-    float cliffJ2 = texture2D(uNoise, wp.xz * 0.0047 + vec2(0.91, 0.13)).r;
+    float cliffJ = 0.5, cliffJ2 = 0.5;
+    if (slope > 0.12) { // where the wall planes start to show
+      cliffJ = texture2D(uNoise, wp.xz * 0.0013 + vec2(0.57, 0.23)).g;
+      cliffJ2 = texture2D(uNoise, wp.xz * 0.0047 + vec2(0.91, 0.13)).r;
+    }
     float wallVScale = 0.87 + cliffJ * 0.26;
     float wallVOff = cliffJ * 9.7 + cliffJ2 * 2.3;
     gWallUVx.y = gWallUVx.y * wallVScale + wallVOff;
@@ -1753,53 +1766,65 @@ void splatCompute() {
   // thresholds; only the PROJECTION switches early.
   float triW = smoothstep(0.12, 0.30, slope);
   float projW = max(steepW, triW); // gate for every planar-projected extra
-  vec4 a = groundSamp(uAlbG, uv * 0.240, df, mipB);
-  vec4 n = groundNrm(uNrmG, uv * 0.240, df, mipB);
+  // dirt patches are an XZ-projected field — on slopes they compressed into
+  // downslope smears ("dirt/grime streaks" critique); steep faces run clean
+  fD *= 1.0 - triW * 0.7;
+  // what is left of the base layer under all those that come on top of it
+  float baseW = (1.0 - fD) * (1.0 - fMs) * (1.0 - fR) * (1.0 - steepW);
+  float planarW = baseW * (1.0 - triW);
+  vec4 a = vec4(0.0);
+  vec4 n = vec4(0.5, 0.5, 1.0, 1.0);
+  if (planarW > SEEN) {
+    a = groundSamp(uAlbG, uv * 0.240, df, mipB);
+    n = groundNrm(uNrmG, uv * 0.240, df, mipB);
+  }
   // r5 anti-tiling: the ground texture's clump pattern repeats at ONE fixed
   // world scale, so every distance ring shows same-size dark blobs — the
   // "camo carpet" read. Re-sample the same layer at a ~2.3x coarser scale and
   // blend it in over ~35 m noise patches: the characteristic pattern scale
   // now wanders across the map instead of stamping uniformly.
-  {
+  if (planarW > SEEN) {
     float scMix = smoothstep(0.40, 0.78, texture2D(uNoise, uvW * 0.0071 + vec2(0.23, 0.51)).g);
     if (scMix > 0.003) {
       a = mix(a, groundSamp(uAlbG, uv * 0.1043, df, mipB), scMix * 0.7);
       n = mix(n, groundNrm(uNrmG, uv * 0.1043, df, mipB), scMix * 0.7);
     }
   }
-  if (triW > 0.003) {
+  if (baseW * triW > SEEN) {
     a = mix(a, wallSamp(uAlbG, 0.240, df, mipB), triW);
     n = mix(n, wallSamp(uNrmG, 0.240, df, mipB), triW);
   }
-  // dirt patches are an XZ-projected field — on slopes they compressed into
-  // downslope smears ("dirt/grime streaks" critique); steep faces run clean
-  fD *= 1.0 - triW * 0.7;
-  a = mix(a, groundSamp(uAlbD, uv * 0.210, df, mipB), fD); n = mix(n, groundNrm(uNrmD, uv * 0.210, df, mipB), fD);
+  if (fD > SEEN) {
+    a = mix(a, groundSamp(uAlbD, uv * 0.210, df, mipB), fD);
+    n = mix(n, groundNrm(uNrmD, uv * 0.210, df, mipB), fD);
+  }
   if (seaSand > 0.003) { // maps r1: bare shoreline apron under the surf line
     a = mix(a, groundSamp(uAlbD, uv * 0.210, df, mipB), seaSand);
     n = mix(n, groundNrm(uNrmD, uv * 0.210, df, mipB), seaSand);
   }
-  a = mix(a, groundSamp(uAlbM, uv * 0.190, df, mipB), fMs); n = mix(n, groundNrm(uNrmM, uv * 0.190, df, mipB), fMs);
+  if (fMs > SEEN) {
+    a = mix(a, groundSamp(uAlbM, uv * 0.190, df, mipB), fMs);
+    n = mix(n, groundNrm(uNrmM, uv * 0.190, df, mipB), fMs);
+  }
   // rock layer: pre-blend planar/wall by triW so the partial-fR band (24-45
   // deg) never lays stretched planar rock over the triplanar sand
-  {
-    vec4 aR = groundSamp(uAlbR, uv * 0.155, df, mipB);
-    vec4 nR = groundNrm(uNrmR, uv * 0.155, df, mipB);
-    if (triW > 0.003) {
-      aR = mix(aR, wallSamp(uAlbR, 0.155, df, mipB), triW);
-      nR = mix(nR, wallSamp(uNrmR, 0.155, df, mipB), triW);
+  if (max(fR, steepW) > SEEN) {
+    vec4 aR = vec4(0.0), aW = vec4(0.0);
+    vec4 nR = vec4(0.5, 0.5, 1.0, 1.0), nW = nR;
+    if (triW < 1.0 - SEEN) {
+      aR = groundSamp(uAlbR, uv * 0.155, df, mipB);
+      nR = groundNrm(uNrmR, uv * 0.155, df, mipB);
     }
-    a = mix(a, aR, fR); n = mix(n, nR, fR);
+    if (triW > SEEN) {
+      aW = wallSamp(uAlbR, 0.155, df, mipB);
+      nW = wallSamp(uNrmR, 0.155, df, mipB);
+    }
+    a = mix(mix(a, mix(aR, aW, triW), fR), aW, steepW);
+    n = mix(mix(n, mix(nR, nW, triW), fR), nW, steepW);
   }
   // wall-coherent low-freq noise: the planar n2 field is near-degenerate down
   // a vertical face (grazing-angle gradient = wavy banding along cliff tops)
-  float n2Wall = wallNoiseG(0.0031, vec2(0.41, 0.13));
-  if (steepW > 0.001) {
-    vec4 aS = wallSamp(uAlbR, 0.155, df, mipB);
-    vec4 nS = wallSamp(uNrmR, 0.155, df, mipB);
-    a = mix(a, aS, steepW);
-    n = mix(n, nS, steepW);
-  }
+  float n2Wall = projW > SEEN ? wallNoiseG(0.0031, vec2(0.41, 0.13)) : n2;
   // meadow macro variation, three scales (~80 m, ~230 m, ~600 m): dry-straw
   // patches, dark clover, and broad field-to-field tone shifts so open ground
   // never reads as one continuous green wash at any distance
@@ -1809,10 +1834,14 @@ void splatCompute() {
   // pattern visibly repeats, ~50-70 m period"). A second incommensurate
   // scale (~128 m, other channel) breaks the period; CPU twin
   // (sampleSplatNoise) mirrors this exactly for grass/dirt correlation.
-  float meadowA = texture2D(uNoise, uvW * 0.0121 + vec2(0.63, 0.29)).r * 0.62
-                + texture2D(uNoise, uvW * 0.00779 + vec2(0.19, 0.71)).g * 0.38;
-  float meadowB = texture2D(uNoise, uvW * 0.0043 + vec2(0.11, 0.87)).g;
-  float meadowC = texture2D(uNoise, uvW * 0.0016 + vec2(0.37, 0.55)).r;
+  float meadowG = (1.0 - fD) * (1.0 - projW);
+  float meadowA = 0.0, meadowB = 1.0, meadowC = 0.5;
+  if (meadowG > SEEN) {
+    meadowA = texture2D(uNoise, uvW * 0.0121 + vec2(0.63, 0.29)).r * 0.62
+            + texture2D(uNoise, uvW * 0.00779 + vec2(0.19, 0.71)).g * 0.38;
+    meadowB = texture2D(uNoise, uvW * 0.0043 + vec2(0.11, 0.87)).g;
+  }
+  if (projW < 1.0 - SEEN) meadowC = texture2D(uNoise, uvW * 0.0016 + vec2(0.37, 0.55)).r;
   // strength capped ~0.30-0.35 with n1 edge breakup so patch borders are
   // ragged at the ~10 m scale — full-strength smoothstep bands read as a
   // broken cloud-shadow projector in wide shots. DARK-CLOVER (uTintB, the
@@ -1822,7 +1851,6 @@ void splatCompute() {
   // r7: meadow tints are planar-projected — on cliff walls they stretched
   // into full-height tint stripes (a big taffy-smear contributor); gate them
   // off steep faces and let the wall macro octave below carry the variation
-  float meadowG = (1.0 - fD) * (1.0 - projW);
   // r4: tint strengths raised ~30% (A 0.22+0.18 -> 0.28+0.20, B 0.14+0.08 ->
   // 0.17+0.09, C 0.16+0.14 -> 0.21+0.16) — the macro dry-straw/clover fields
   // were too subtle to register from the chase camera and the ground read as
@@ -1840,14 +1868,18 @@ void splatCompute() {
     // r3: far edge is per-map (uMidFar; desert extends it to ~820 m so the
     // dapple carries the open erg past the old 480 m cutoff)
     float dMid = smoothstep(20.0, 55.0, effDist) * (1.0 - smoothstep(uMidFar * 0.46, uMidFar, effDist));
-    vec2 uvA = uv * 0.017;
-    float ha = texture2D(uNoise, uvA).r;
-    vec2 ga = vec2(texture2D(uNoise, uvA + vec2(0.006, 0.0)).r - ha,
-                   texture2D(uNoise, uvA + vec2(0.0, 0.006)).r - ha);
-    vec2 uvB = uv * 0.0052;
-    float hb = texture2D(uNoise, uvB).g;
-    vec2 gb = vec2(texture2D(uNoise, uvB + vec2(0.005, 0.0)).g - hb,
-                   texture2D(uNoise, uvB + vec2(0.0, 0.005)).g - hb);
+    float ha = 0.5;
+    vec2 ga = vec2(0.0), gb = vec2(0.0);
+    if (dMid > SEEN) {
+      vec2 uvA = uv * 0.017;
+      ha = texture2D(uNoise, uvA).r;
+      ga = vec2(texture2D(uNoise, uvA + vec2(0.006, 0.0)).r - ha,
+                texture2D(uNoise, uvA + vec2(0.0, 0.006)).r - ha);
+      vec2 uvB = uv * 0.0052;
+      float hb = texture2D(uNoise, uvB).g;
+      gb = vec2(texture2D(uNoise, uvB + vec2(0.005, 0.0)).g - hb,
+                texture2D(uNoise, uvB + vec2(0.0, 0.005)).g - hb);
+    }
     // uMidRelief: per-map scale — bright low-sun sand turns this dapple into
     // a leopard-spot shadow field, so the desert runs it well under 1.0 and
     // leans on the anisotropic wind ripples for mid-frequency character
@@ -1862,18 +1894,19 @@ void splatCompute() {
     // wall-plane sample takes over on steep faces (r5). Mix the SAMPLES, not
     // the coordinates: coordinate blending smeared diagonal fur across every
     // partially-steep slope.
-    vec3 dnRa = texture2D(uNrmR, uv * 0.041).xyz;
-    vec3 dnRb = wallTex(uNrmR, 0.041);
-    vec3 dnR = mix(dnRa, dnRb, steepW) * 2.0 - 1.0;
-    n.xy += dnR.xy * fR * 0.9 * dMid;
+    if (fR * dMid > SEEN) {
+      vec3 dnR = texture2D(uNrmR, uv * 0.041).xyz;
+      if (steepW > SEEN) dnR = mix(dnR, wallTex(uNrmR, 0.041), steepW);
+      n.xy += (dnR.xy * 2.0 - 1.0) * fR * 0.9 * dMid;
+    }
   }
   // horizontal strata banding on steep faces (mesa cliff walls), world-Y driven
   // r4 terrain_environment: band start 0.24 -> 0.36 slope (~31 deg -> ~40 deg)
   // — moderate DUNE flanks fell inside the old band and carried the sin-bed
   // stripes as "pink contour-band marbling over the sand" (desert critique);
   // strata now live only on genuine cliff faces
-  if (uStrata > 0.001) {
-    float steep = smoothstep(0.36, 0.58, slope) * rockGate; // r6: beds only on real mesa rock
+  float steep = uStrata > 0.001 ? smoothstep(0.36, 0.58, slope) * rockGate : 0.0; // r6: beds only on real mesa rock
+  if (steep > SEEN) {
     // r7: bed phase warped by the WALL-plane noise, not planar n2 — planar
     // n2 is sampled at grazing angles down a vertical face, so its rapid
     // horizontal gradient sheared the beds into wavy taffy along cliff tops.
@@ -2040,8 +2073,10 @@ void splatCompute() {
     n.xy += dn.xy * 0.85 * dNear;
     float micro = texture2D(uNoise, uv * 0.171).r;
     a.rgb *= 1.0 + (micro - 0.5) * 0.30 * dNear * uMicroAmp;
-    vec4 grav = texture2D(uAlbR, uv * 0.83);
-    a.rgb = mix(a.rgb, grav.rgb * vec3(1.02, 0.96, 0.86), roadCore * 0.42 * dNear);
+    if (roadCore > SEEN) {
+      vec4 grav = texture2D(uAlbR, uv * 0.83);
+      a.rgb = mix(a.rgb, grav.rgb * vec3(1.02, 0.96, 0.86), roadCore * 0.42 * dNear);
+    }
     // sub-10 m second octave: clod/blade relief right under the camera
     // r6 terrain_environment: band widened (5-15 -> 6-26 m) and the octave
     // now carries ALBEDO as well as normal — the 5-20 m meadow read as one
@@ -2085,6 +2120,7 @@ void splatCompute() {
       // noise-feathered 0.10-0.26 ramp read as water-eroded banks; a paved
       // street must end on a near-kerb line
       float paveCore = smoothstep(0.15, 0.24, mk.r + (n1hs - 0.5) * 0.025) * uRoadTex;
+      if (paveCore > SEEN) {
       vec4 pav = splatSamp(uAlbR, uv * 0.31, df, mipB);
       vec4 pnn = splatSamp(uNrmR, uv * 0.31, df, mipB);
       float pvar = texture2D(uNoise, uv * 0.037 + vec2(0.77, 0.19)).r; // NB: "patch" is a reserved word in GLSL ES
@@ -2095,6 +2131,7 @@ void splatCompute() {
       a.rgb = mix(a.rgb, pav.rgb * uRoadTint, paveCore * 0.94);
       a.a = mix(a.a, pav.a, paveCore * 0.85);
       n = mix(n, pnn, paveCore * 0.85);
+      }
       // gutter shading: a darkened seam just inside the pavement edge gives
       // the street a built profile even before the kerb geometry resolves
       float gutter = smoothstep(0.06, 0.20, mk.r) * (1.0 - smoothstep(0.22, 0.42, mk.r));
@@ -2165,7 +2202,7 @@ void splatCompute() {
     if (uSea > 0.5) { // maps r1: open water "drifts" are sand shoals, not snow
       a = mix(a, groundSamp(uAlbD, uv * 0.210, df, mipB), driftW * 0.85);
       n = mix(n, groundNrm(uNrmD, uv * 0.210, df, mipB), driftW * 0.85);
-    } else {
+    } else if (driftW > SEEN) {
       a = mix(a, groundSamp(uAlbG, uv * 0.240, df, mipB), driftW);
       n = mix(n, groundNrm(uNrmG, uv * 0.240, df, mipB), driftW);
     }
@@ -2311,9 +2348,9 @@ void splatCompute() {
   // <<< terrain_environment r2 ------------------------------------------------
   // distant mottling: forest-floor/heather patches keep far hills from reading
   // as one flat green wash
-  float mot = texture2D(uNoise, uv * 0.0022 + vec2(0.17, 0.71)).g;
   // r7: planar-projected far mottling gated off steep faces (vertical stripes)
   float motG = farM * (1.0 - projW);
+  float mot = motG > SEEN ? texture2D(uNoise, uv * 0.0022 + vec2(0.17, 0.71)).g : 0.0;
   // r8: darkening 0.20 -> 0.13 with a wider, later ramp — at 0.20 the term
   // stamped muddy cloud-shadow blotches across mid-distance sand/meadow
   a.rgb *= 1.0 - motG * 0.13 * smoothstep(0.55, 0.95, mot);
@@ -2548,7 +2585,7 @@ function createSplatMaterial(engineCtx, layout, splatCfg, mapId = 'verdant', lan
       SPLAT_NORMAL_FRAG);
   };
   engineCtx.setupShadowMaterial(mat, splatHook);
-  mat.customProgramCacheKey = () => 'world-terrain-splat-v21';
+  mat.customProgramCacheKey = () => 'world-terrain-splat-v22';
   return mat;
 }
 

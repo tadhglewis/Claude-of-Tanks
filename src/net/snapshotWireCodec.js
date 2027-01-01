@@ -66,11 +66,13 @@ function encodeInputEnvelope(envelope) {
     input.aimDistance,
     input.shellSlot,
     input.actionBits,
+    input.ticks,
+    input.viewTick,
   ];
 }
 
 function decodeInputEnvelope(wire) {
-  if (wire.length !== 17) throw new TypeError('invalid input wire packet');
+  if (wire.length !== 19) throw new TypeError('invalid input wire packet');
   return {
     v: wire[1],
     type: 'input',
@@ -90,6 +92,8 @@ function decodeInputEnvelope(wire) {
       aimDistance: wire[14],
       shellSlot: wire[15],
       actionBits: wire[16],
+      ticks: wire[17],
+      viewTick: wire[18],
     },
   };
 }

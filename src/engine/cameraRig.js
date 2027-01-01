@@ -18,6 +18,7 @@
  */
 import * as THREE from 'three';
 import { ImprovedNoise } from 'three/examples/jsm/math/ImprovedNoise.js';
+import { followPoint } from './follow.js';
 
 const ORBIT_STEPS = [24, 18, 13, 9, 6, 4]; // meters, wheel-in moves toward the end
 const SNIPER_ZOOMS_BASE = [2, 4, 8];
@@ -186,6 +187,7 @@ export function createCameraRig(camera, deps) {
   // the camera at the 4 m step inside the nearest bush.
   let preSniperStep = -1;
   const pivot = new THREE.Vector3();
+  const lastPivotTarget = new THREE.Vector3();
   let pivotInitialized = false;
   // >>> gameplay_feel r4: current uphill camera lift in meters (eased)
   let climbLift = 0;
@@ -267,13 +269,14 @@ export function createCameraRig(camera, deps) {
     pivotTargetFor(player, _pivotTarget);
     if (snap || !pivotInitialized) {
       pivot.copy(_pivotTarget);
+      lastPivotTarget.copy(_pivotTarget);
       pivotInitialized = true;
       dist = ORBIT_STEPS[step];
       // >>> gameplay_feel r4: snaps are deterministic screenshot poses — no lift
       climbLift = 0;
       // <<< gameplay_feel r4
     } else {
-      pivot.lerp(_pivotTarget, 1 - Math.exp(-dt / PIVOT_FOLLOW_TAU_S));
+      followPoint(pivot, lastPivotTarget, _pivotTarget, dt, PIVOT_FOLLOW_TAU_S);
       dist += (ORBIT_STEPS[step] - dist) * (1 - Math.exp(-dt / DIST_LERP_TAU_S));
     }
 
@@ -516,8 +519,9 @@ export function createCameraRig(camera, deps) {
     pivotTargetFor(ent, _pivotTarget);
     if (spec.pivot === null) {
       spec.pivot = new THREE.Vector3().copy(_pivotTarget);
+      spec.lastPivotTarget = _pivotTarget.clone();
     } else {
-      spec.pivot.lerp(_pivotTarget, 1 - Math.exp(-dt / PIVOT_FOLLOW_TAU_S));
+      followPoint(spec.pivot, spec.lastPivotTarget, _pivotTarget, dt, PIVOT_FOLLOW_TAU_S);
     }
     // killcam r2: ease the live orbit toward the cursor-fed targets — the
     // free orbit damps like the chase cam's smoothed free look instead of
