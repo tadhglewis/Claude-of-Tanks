@@ -13,7 +13,7 @@ import { VISIBLE_TANK_IDS } from '../vehicles/specs.js';
 import { MAP_IDS } from '../world/maps/index.js';
 import { serializeLobby } from './lobby.js';
 import { beginServerMatch } from './privateMatchHandoff.js';
-import { JOIN, MAX_ROOM_PLAYERS, PrivateRoomHostSession } from './privateRoomSession.js';
+import { JOIN, MAX_ROOM_PLAYERS, PrivateRoomHostSession, askToJoin } from './privateRoomSession.js';
 
 export const maxPlayers = MAX_ROOM_PLAYERS;
 
@@ -57,6 +57,8 @@ export default function serveRoom(room) {
     openLobby(from, request || {});
     session.join(from, request);
   });
+  // It was started again, and what it knew is gone. The players open a new lobby.
+  if (room.returned) askToJoin(room);
 
   let last = performance.now();
   const timer = setInterval(() => {

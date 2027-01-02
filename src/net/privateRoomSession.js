@@ -75,7 +75,7 @@ export class PrivateRoomHostSession {
       this.runtime.onState(() => this.#describe()),
     ];
     // For players who were here before this lobby, such as when the last host left.
-    if (host.id === room.me.id) room.send(HOST, {});
+    if (host.id === room.me.id) askToJoin(room);
     this.#describe();
   }
 
@@ -276,6 +276,9 @@ export class PrivateRoomClientSession {
 
   close(reason = 'client_closed') { if (this.detach(reason)) this.room.leave(); }
 }
+
+/** Tells everyone in the room to join again, as whoever hosts it doesn't know them yet. */
+export function askToJoin(room) { room.send(HOST, {}); }
 
 /** Runs when whoever hosts the room opened a lobby. Returns a function that stops it. */
 export function onLobbyOpened(room, run) {

@@ -101,4 +101,17 @@ const later = own();
 for (let step = 0; step < 5; step++) { bobMatch.submitInput(drive, 0); await run(200); }
 assert.ok(Math.hypot(own().x - later.x, own().z - later.z) > 1, 'he still drives');
 stop();
+
+// The server is started again in the same room.
+bob.detach();
+let asked = false;
+bob.room.on('tank-host', () => { asked = true; });
+Object.assign(serverRoom, { returned: true });
+const stopAgain = serveRoom(serverRoom);
+await settle();
+assert.ok(asked, 'whoever is still there hears that they have to join again');
+const bobAgain = new PrivateRoomClientSession({ room: bob.room, selection });
+await bobAgain.ready;
+assert.equal(bobAgain.runtime.roomState.hostId, 'bob-seat');
+stopAgain();
 console.log('match server selftest passed');
